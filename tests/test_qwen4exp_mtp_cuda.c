@@ -273,7 +273,9 @@ static void drafts_vs_cpu(pn_qwen4exp_cuda *g, const pn_qwen4exp_model *m, int c
         return;
     }
     float zero[HCD] = { 0 };
-    const int from = win > 0 && L > win ? L - win : 0;
+    /* PN_Q4_MTP_TEST_RED=win: the CPU block takes every prompt row though the handle windows */
+    const char *red = getenv("PN_Q4_MTP_TEST_RED");
+    const int from = win > 0 && L > win && !(red && strcmp(red, "win") == 0) ? L - win : 0;
     for (int t = 0; t < L; t++) {   /* CPU trunk h and MTP catch-up: slot t = (t_t, h_{t-1}) */
         if (pn_qwen4exp_session_step(s, ids[t], NULL, h + (size_t)t * HCD) != 0 ||
             (t >= from &&

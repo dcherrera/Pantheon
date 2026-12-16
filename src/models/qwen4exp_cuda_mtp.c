@@ -307,6 +307,19 @@ static int mtp_pass(pn_q4c *g, const int *seqs, const int *pos, const uint32_t *
 }
 
 /* Upload n h rows (host, [n][hcd]) into every MTP rank's mtp_hin from row at. */
+/* PN_Q4_MTP_RED=hist (read once, gates only): a chunked history pass feeds its rows the h one row
+ * late (row t gets h_t, not h_{t-1}), so the drafts must leave the CPU block's. 1 on, else 0. */
+static int hist_red(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("PN_Q4_MTP_RED");
+        on = v && strcmp(v, "hist") == 0;
+        if (on)
+            fprintf(stderr, "qwen4exp cuda: RED PN_Q4_MTP_RED=hist (gates only)\n");
+    }
+    return on;
+}
+
 static void hin_upload(pn_q4c *g, const float *h, int at, int n) {
     const size_t hb = hcd_floats(g) * sizeof(float);
     for (int p = 0; p < g->n_rank; p++) {
@@ -444,7 +457,7 @@ static int take_one(pn_q4c *g, int seq, const uint32_t *tokens, const float *h, 
         const double t0 = now_ms();
         hin_upload(g, q->mtp_h, 0, 1);   /* row 0: the h before this pass's first token */
         if (c > 1)
-            hin_upload(g, h + (size_t)off * hcd, 1, c - 1);
+            hin_upload(g, h + (size_t)(off + hist_red()) * hcd, 1, c - 1);
         if (mtp_pass(g, seqs, pos, tokens + off, c, 0, 0, NULL, NULL, !g->mtp_slot_hist) != 0)
             return -1;
         hist_book(g, c, t0);

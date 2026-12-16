@@ -14,6 +14,8 @@
 #   pos      (PN_Q4_VERIFY_RED) every verify row one position late
 #   topk     (PN_Q4_VERIFY_RED) a verify with top-k rows on hands top-k rows, not full ones
 #   accept   (PN_Q4_MTP_TEST_RED) the greedy loop keeps every draft without the compare
+#   hist     (PN_Q4_MTP_RED) a chunked head-history pass feeds its rows the h one row late
+#   win      (PN_Q4_MTP_TEST_RED) the CPU block takes every prompt row though the handle windows
 #
 # usage: [ONLY="arm ..."] tests/host/qwen4exp_mtp_cuda_red.sh <foundry dir>
 set -u
@@ -43,5 +45,7 @@ arm no_hist PN_Q4_VERIFY_RED=no_hist FAIL
 arm pos PN_Q4_VERIFY_RED=pos FAIL
 arm topk PN_Q4_VERIFY_RED=topk FAIL
 arm accept PN_Q4_MTP_TEST_RED=accept FAIL
+arm hist PN_Q4_MTP_RED=hist FAIL
+arm win PN_Q4_MTP_TEST_RED=win FAIL
 if [ "$fails" -eq 0 ]; then echo "RED PASS"; else echo "RED FAIL ($fails)"; fi
 exit $((fails > 0))
