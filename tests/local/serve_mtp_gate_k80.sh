@@ -23,6 +23,8 @@
 #          sold   son on the PR 313 schedule (history row by row, qwen35 priors, no confidence cut, argmax
 #                 drafts: PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0)
 #          sw / onw  son / on with the prefill history window PN_Q4_MTP_HIST_W=$HIST_W
+#          sled   son with the engine's step ledger (PN_QWEN4_STEP_LEDGER): wall, drain and launches per pass
+#                 kind and rows, in gate.txt
 #          sprobe / gprobe  son / on with PN_MTP_PROBE=1 (per-draft acceptance: live, argmax, coupled,
 #                 rejection-sampling bound; the probe's host work slows them, so their speeds are not used)
 #        Phases: solo  seats s1..s4 each alone, a ~1.7k-token prompt, N_GEN tokens;
@@ -87,6 +89,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
               envs=(PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0) ;;
         sw) extra=("${head[@]}"); envs=(PN_Q4_MTP_HIST_W="$HIST_W"); temp=(--temperature -1) ;;
         sprobe) extra=("${head[@]}"); envs=(PN_MTP_PROBE=1); temp=(--temperature -1) ;;
+        sled) extra=("${head[@]}"); envs=(PN_QWEN4_STEP_LEDGER="$d/ledger.tsv"); temp=(--temperature -1) ;;
         *) note "unknown arm $arm"; return 1 ;;
     esac
     rm -rf "$d" && mkdir -p "$d"
@@ -182,6 +185,12 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
     kept=$(sed -n 's/.*cycles, [0-9]* drafts, \([0-9]*\) accepted.*/\1/p' "$d/serve.log" | awk '{ s += $1 } END { print s + 0 }')
     errs=$(grep -Ec 'MTP cycle failed|speculative step failed|refused: a verify waits|decode_slots failed|MTP draft: sequence' "$d/serve.log")
     note "$arm: $(wc -l < "$d/hashes.txt") hashes (want $want), MTP cycles $cycles kept drafts $kept, errors $errs"
+    [ -s "$d/ledger.tsv" ] && awk -F'\t' -v a="$arm" '{ k = ""; w = 0; l = 0; d = 0
+            for (i = 1; i <= NF; i++) { split($i, f, "="); if (f[1] == "kind") k = f[2]; if (f[1] == "n") k = k "/" f[2]
+                if (f[1] == "wall") w = f[2]; if (f[1] == "launches") l = f[2]; if (f[1] == "drain_ms") d = f[2] }
+            if (k != "") { s[k] += w; c[k]++; L[k] += l; D[k] += d } }
+        END { for (k in s) if (c[k] > 20) printf "  %s ledger %s passes=%d wall_ms=%.2f drain_ms=%.2f launches=%.0f\n",
+                  a, k, c[k], s[k] / c[k], D[k] / c[k], L[k] / c[k] }' "$d/ledger.tsv" | sort | tee -a "$out/gate.txt"
     grep '\[spec\] mtp-cuda request\|\[spec\] mtp-cuda history\|\[spec\] mtp-cuda coupled' "$d/serve.log" | sed "s/^/  $arm /" >> "$out/gate.txt"
     grep '^MTP PROBE' "$d/serve.log" | tail -12 | sed "s/^/  $arm /" >> "$out/gate.txt"
     [ "$(wc -l < "$d/hashes.txt")" = "$want" ] || { note "$arm: FAIL hash count"; return 1; }
@@ -191,7 +200,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
     [ "$(cat "$d/sampling.txt")" = "\"sampling_defaults\":{\"temperature\":$t,\"top_p\":$p,\"top_k\":$k}" ] ||
         { note "$arm: FAIL serve sampling defaults '$(cat "$d/sampling.txt")' are not $SAMPLING"; return 1; }
     case $arm in
-        on | d1 | red | son | sd1 | stopk | onw | gprobe | sw | sprobe | sold)
+        on | d1 | red | son | sd1 | stopk | onw | gprobe | sw | sprobe | sold | sled)
             [ "$cycles" -gt 0 ] && [ "$kept" -gt 0 ] || { note "$arm: FAIL no MTP cycle kept a draft"; return 1; } ;;
         off | soff) [ "$cycles" = 0 ] || { note "$arm: FAIL MTP cycles without a head"; return 1; } ;;
     esac
