@@ -103,6 +103,9 @@ typedef struct {
  * the prompt ends (the serve's PN_QWEN4_PREFILL_SUB calls); PN_Q4_MTP_TEST_RED=noend skips the
  * telling, so a window counts back from each call's end and the drafts must leave the CPU block's. */
 static int g_split;
+/* drafts_vs_cpu drafts at every g_gap-th position (plain steps between: their rows wait in the head's
+ * backlog, and past PN_Q4C_MTP_QUEUE of them catch up in passes of their own before the draft). */
+static int g_gap = 1;
 
 static int prefill_conv(pn_qwen4exp_cuda *g, int seq, int c, float *h) {
     uint32_t ids[MAX_PROMPT];
@@ -305,6 +308,16 @@ static void drafts_vs_cpu(pn_qwen4exp_cuda *g, const pn_qwen4exp_model *m, int c
     for (int k = 0; k < N_AFTER - 1; k++) {
         const int p = L + k, s0 = 0;
         uint32_t d[D];
+        static float hp[HCD];
+        if (k % g_gap != 0) {   /* a plain step on both, no draft */
+            if (pn_qwen4exp_session_step(s, ids[p], NULL, h + (size_t)p * HCD) != 0 ||
+                pn_qwen4exp_mtp_step(mt, ids[p], h + (size_t)(p - 1) * HCD, NULL, NULL) != 0 ||
+                pn_qwen4exp_cuda_step(g, ids[p], NULL, hp) != 0) {
+                (*miss)++;
+                goto out;
+            }
+            continue;
+        }
         if (pn_qwen4exp_cuda_mtp_draft(g, &s0, &ids[p], 1, D, d) != 0) {
             (*miss)++;
             goto out;
@@ -332,7 +345,6 @@ static void drafts_vs_cpu(pn_qwen4exp_cuda *g, const pn_qwen4exp_model *m, int c
             hin = ho;
         }
         /* drop the CPU draft slots, then commit position p on both (a plain step) */
-        static float hp[HCD];
         if (pn_qwen4exp_mtp_truncate(mt, p - from) != 0 ||
             pn_qwen4exp_session_step(s, ids[p], NULL, h + (size_t)p * HCD) != 0 ||
             pn_qwen4exp_mtp_step(mt, ids[p], h + (size_t)(p - 1) * HCD, NULL, NULL) != 0 ||
@@ -388,6 +400,16 @@ static void layout_checks(pn_qwen4exp_cuda *g, conv_ref *ref, const pn_qwen4exp_
     for (int c = 0; kv_type == PN_QWEN4EXP_KV_FP32 && c < N_CONV; c++)
         drafts_vs_cpu(g, m, c, 0, &same, &ties, &miss);
     printf("  drafts vs CPU MTP: %d equal, %d near ties, %d differ\n", same, ties, miss);
+    ASSERT_INT_EQ(miss, 0);
+    ASSERT_TRUE(kv_type != PN_QWEN4EXP_KV_FP32 || same > 0);
+    /* a draft every 12th position: 11 plain steps' rows catch up before it */
+    same = ties = miss = 0;
+    g_gap = 12;
+    for (int c = 0; kv_type == PN_QWEN4EXP_KV_FP32 && c < N_CONV; c++)
+        drafts_vs_cpu(g, m, c, 0, &same, &ties, &miss);
+    g_gap = 1;
+    printf("  drafts vs CPU MTP, a draft every 12 positions: %d equal, %d near ties, %d differ\n", same,
+           ties, miss);
     ASSERT_INT_EQ(miss, 0);
     ASSERT_TRUE(kv_type != PN_QWEN4EXP_KV_FP32 || same > 0);
 

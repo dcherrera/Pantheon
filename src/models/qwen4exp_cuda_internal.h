@@ -30,7 +30,9 @@ extern "C" {
 #define PN_Q4C_N_XCHG     4    /* exchange sites per layer: E1 core, E2 out, E3 hid, E4 down */
 #define PN_Q4C_VROWS      16   /* rows of one verify pass (all its sequences) */
 #define PN_Q4C_VSEQ_ROWS  4    /* rows of one sequence in a verify: the seed + 3 drafts */
-#define PN_Q4C_MTP_QUEUE  8    /* MTP rows a sequence holds back for the next draft's first pass */
+#define PN_Q4C_MTP_QUEUE  8    /* MTP rows that ride the next draft's first pass */
+#define PN_Q4C_MTP_BACKLOG 128 /* MTP rows a sequence holds back (plain steps between drafts) before a
+                                * catch-up pass; more than PN_Q4C_MTP_QUEUE catch up just before the draft */
 
 /** A matvec-ready weight: Q8_0 repacked (fc_repack_weight), BF16 / F32 as stored. */
 typedef struct {
@@ -136,7 +138,7 @@ typedef struct {
     float *mtp_h;
     /* rows pushed but not yet run (qwen4exp_cuda_mtp.c): tokens and their h inputs [hc * n_embd] */
     int mtp_q;
-    uint32_t mtp_qtok[PN_Q4C_MTP_QUEUE];
+    uint32_t mtp_qtok[PN_Q4C_MTP_BACKLOG];
     float *mtp_qh;
     /* a verify waiting for its commit (qwen4exp_cuda_verify.c): its rows in the pass, the
      * engram history before it, its index among the pass's sequences */

@@ -300,7 +300,7 @@ int pn_q4c_seq_alloc(pn_q4c *g, pn_q4c_seq *q) {
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
     memset(q, 0, sizeof(*q));
     if (g->mtp && (!(q->mtp_h = calloc(hcd, sizeof(float))) ||
-                   !(q->mtp_qh = calloc(PN_Q4C_MTP_QUEUE * hcd, sizeof(float)))))
+                   !(q->mtp_qh = calloc(PN_Q4C_MTP_BACKLOG * hcd, sizeof(float)))))
         goto fail;
     for (int p = 0; p < g->n_rank; p++) {
         q->st[p] = calloc((size_t)(hp->n_layer + g->mtp), sizeof(*q->st[p]));

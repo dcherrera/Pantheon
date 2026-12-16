@@ -17,10 +17,11 @@
  * phases go row by row at each row's slot (qwen4exp_cuda_slots.c), so one pass carries several
  * sequences and several slots of one.
  *
- * History: slot q = (token q, trunk h of q - 1), h of -1 = 0; up to PN_Q4C_MTP_QUEUE pushed rows
- * wait and run ahead of the next draft's first row in the same pass. Drafts: step 0 = (seed, h of
- * the last committed token) at the sequence's position, step i = (draft i, h_out of step i - 1) one
- * slot on. Draft slots are rewritten by the next catch-up; the indexer's raw-key ring (slot =
+ * History: slot q = (token q, trunk h of q - 1), h of -1 = 0; pushed rows wait for the next draft:
+ * up to PN_Q4C_MTP_QUEUE run ahead of its first row in the same pass, more (up to PN_Q4C_MTP_BACKLOG,
+ * the plain steps between drafts) catch up just before it in passes of their own. Drafts: step 0 =
+ * (seed, h of the last committed token) at the sequence's position, step i = (draft i, h_out of step
+ * i - 1) one slot on. Draft slots are rewritten by the next catch-up; the indexer's raw-key ring (slot =
  * position % compress_ratio), which drafts past the first would wrap over kept slots, is saved
  * after the first pass and put back after the last.
  *
@@ -307,8 +308,9 @@ static int mtp_pass(pn_q4c *g, const int *seqs, const int *pos, const uint32_t *
 }
 
 /* Upload n h rows (host, [n][hcd]) into every MTP rank's mtp_hin from row at. */
-/* PN_Q4_MTP_RED=hist (read once, gates only): a chunked history pass feeds its rows the h one row
- * late (row t gets h_t, not h_{t-1}), so the drafts must leave the CPU block's. 1 on, else 0. */
+/* PN_Q4_MTP_RED=hist (read once, gates only): a chunked history pass or a catch-up feeds its rows
+ * the h one row late (row t gets h_t, not h_{t-1}), so the drafts must leave the CPU block's. 1 on,
+ * else 0. */
 static int hist_red(void) {
     static int on = -1;
     if (on < 0) {
@@ -406,40 +408,40 @@ int pn_q4c_mtp_window(pn_q4c *g, int n) {
     return from;
 }
 
-/* Every sequence's queued rows in one pass (no drafts). 0 or -1. */
-static int mtp_flush_all(pn_q4c *g) {
-    const size_t hcd = hcd_floats(g), hb = hcd * sizeof(float);
-    int rseq[PN_Q4C_MAX_SEQ * PN_Q4C_MTP_QUEUE], rpos[PN_Q4C_MAX_SEQ * PN_Q4C_MTP_QUEUE], r = 0;
-    uint32_t rtok[PN_Q4C_MAX_SEQ * PN_Q4C_MTP_QUEUE];
-    for (int i = 0; i < g->n_seq; i++) {
-        const pn_q4c_seq *q = &g->seq[i];
-        for (int j = 0; j < q->mtp_q; j++, r++) {
-            rseq[r] = i;
-            rpos[r] = q->mtp_n + j;
-            rtok[r] = q->mtp_qtok[j];
-            memcpy(g->mtp_host + (size_t)r * hcd, q->mtp_qh + (size_t)j * hcd, hb);
+/* Sequence seq's held-back rows as passes of their own (consecutive slots, the prefill kernels). 0 or
+ * -1 (the sequence's head is then out of step: its caller breaks it). */
+static int mtp_catch_up(pn_q4c *g, int seq) {
+    pn_q4c_seq *q = &g->seq[seq];
+    const size_t hcd = hcd_floats(g);
+    int seqs[PN_QWEN4EXP_CUDA_CHUNK], pos[PN_QWEN4EXP_CUDA_CHUNK];
+    const int step = g->rows < PN_QWEN4EXP_CUDA_CHUNK ? g->rows : PN_QWEN4EXP_CUDA_CHUNK;
+    for (int off = 0; off < q->mtp_q; off += step) {
+        const int c = q->mtp_q - off < step ? q->mtp_q - off : step;
+        for (int j = 0; j < c; j++) {
+            seqs[j] = seq;
+            pos[j] = q->mtp_n + j;
         }
+        const double t0 = now_ms();
+        hin_upload(g, q->mtp_qh + (size_t)(off + hist_red()) * hcd, 0, c - hist_red());
+        if (mtp_pass(g, seqs, pos, q->mtp_qtok + off, c, 0, 0, NULL, NULL, !g->mtp_slot_hist) != 0)
+            return -1;
+        hist_book(g, c, t0);
+        q->mtp_n += c;
     }
-    if (r == 0)
-        return 0;
-    if (r > g->rows) {
-        fprintf(stderr, "qwen4exp cuda: MTP: %d queued rows exceed a pass of %d\n", r, g->rows);
-        return -1;
-    }
-    const double t0 = now_ms();
-    hin_upload(g, g->mtp_host, 0, r);
-    if (mtp_pass(g, rseq, rpos, rtok, r, 0, 0, NULL, NULL, 0) != 0)
-        return -1;
-    hist_book(g, r, t0);
-    for (int i = 0; i < g->n_seq; i++) {
-        g->seq[i].mtp_n += g->seq[i].mtp_q;
-        g->seq[i].mtp_q = 0;
-    }
+    q->mtp_q = 0;
     return 0;
 }
 
-/* Sequence seq committed n tokens with their trunk residuals h [n][hcd] (host): a few wait for the
- * next draft's first pass; a full queue runs every queue first; more than a queue run now. */
+/* Every sequence's held-back rows (no drafts). 0 or -1. */
+static int mtp_flush_all(pn_q4c *g) {
+    for (int i = 0; i < g->n_seq; i++)
+        if (g->seq[i].mtp_q > 0 && mtp_catch_up(g, i) != 0)
+            return -1;
+    return 0;
+}
+
+/* Sequence seq committed n tokens with their trunk residuals h [n][hcd] (host): a few are held back
+ * for the next draft (a full backlog catches up first); more than a queue run now, after it. */
 static int take_one(pn_q4c *g, int seq, const uint32_t *tokens, const float *h, int n) {
     pn_q4c_seq *q = &g->seq[seq];
     const size_t hcd = hcd_floats(g), hb = hcd * sizeof(float);
@@ -447,9 +449,10 @@ static int take_one(pn_q4c *g, int seq, const uint32_t *tokens, const float *h, 
         fprintf(stderr, "qwen4exp cuda: MTP history past the cap\n");
         return -1;
     }
-    if (q->mtp_q + n > PN_Q4C_MTP_QUEUE && mtp_flush_all(g) != 0)
+    if (q->mtp_q > 0 && (q->mtp_q + n > PN_Q4C_MTP_BACKLOG || n > PN_Q4C_MTP_QUEUE) &&
+        mtp_catch_up(g, seq) != 0)
         return -1;
-    if (n <= PN_Q4C_MTP_QUEUE) {   /* wait for the next draft's first pass */
+    if (n <= PN_Q4C_MTP_QUEUE) {   /* wait for the next draft */
         for (int j = 0; j < n; j++) {
             q->mtp_qtok[q->mtp_q] = tokens[j];
             memcpy(q->mtp_qh + (size_t)q->mtp_q * hcd, j == 0 ? q->mtp_h : h + (size_t)(j - 1) * hcd,
@@ -531,6 +534,11 @@ static int draft_run(pn_q4c *g, const int *seqs, const uint32_t *seeds, int n, i
             return -1;
         }
     }
+    /* a long backlog (plain steps since the last draft) catches up in passes of its own; a queue
+     * rides the draft's first pass */
+    for (int i = 0; i < n; i++)
+        if (g->seq[seqs[i]].mtp_q > PN_Q4C_MTP_QUEUE && mtp_catch_up(g, seqs[i]) != 0)
+            return -1;
     int queued = 0;
     for (int i = 0; i < n; i++)
         queued += g->seq[seqs[i]].mtp_q;
