@@ -354,6 +354,11 @@ typedef struct {
 int pn_qwen4exp_cuda_mtp_draft_ex(pn_qwen4exp_cuda *g, int seq, uint32_t seed, int depth,
                                   uint32_t *drafts, const pn_qwen4exp_cuda_draft_opts *o);
 
+/** Set the head's prefill history: window (0 = every row; else a prefill of more than window tokens
+ *  feeds the head only its last window) and slot_rows (1: history chunks row by row, the PR 313
+ *  schedule). The env PN_Q4_MTP_HIST_W / PN_Q4_MTP_HIST_ROWS set them at open. */
+void pn_qwen4exp_cuda_set_mtp_hist(pn_qwen4exp_cuda *g, int window, int slot_rows);
+
 /** The head's history totals since the handle opened: rows run, passes, prompt rows a window
  *  skipped, host ms (wall, sync included). Any pointer may be NULL. */
 void pn_qwen4exp_cuda_mtp_hist_stats(const pn_qwen4exp_cuda *g, long *rows, long *passes,

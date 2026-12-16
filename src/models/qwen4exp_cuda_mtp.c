@@ -345,6 +345,13 @@ void pn_qwen4exp_cuda_mtp_hist_stats(const pn_qwen4exp_cuda *g, long *rows, long
         *ms = g ? g->mtp_hist_ms : 0.0;
 }
 
+void pn_qwen4exp_cuda_set_mtp_hist(pn_qwen4exp_cuda *g, int window, int slot_rows) {
+    if (!g)
+        return;
+    g->mtp_win = window > 0 ? window : 0;
+    g->mtp_slot_hist = slot_rows ? 1 : 0;
+}
+
 int pn_q4c_mtp_window(pn_q4c *g, int n) {
     pn_q4c_seq *q = g->sq;
     if (!g->mtp)

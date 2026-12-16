@@ -13,6 +13,9 @@
  *   (acc: share of cycles whose draft j was kept, given draft j - 1 was), "LOSSLESS N=.. d=.. PASS|FAIL"
  *   and Assay lines. env QWEN4EXP_KV (default f16), PN_Q4_MTP_BENCH_RED=accept (keep every draft
  *   unchecked: LOSSLESS must FAIL), PN_Q4_MTP_HIST_W (the head's prefill window, engine).
+ *   PN_Q4_MTP_BENCH_WIN=a,b,.. (default 0): the whole bench once per head history mode on one load:
+ *   w > 0 the prefill window w, 0 every row, -1 every row in row-by-row passes (the PR 313 schedule);
+ *   lines then lead with "W=w".
  *   "PREFILL N=.. ms=.." is each arm's prefill wall (plain: the head's history at the window, spec: every
  *   pass read back for the caller's h).
  *   PN_Q4_MTP_DUMP=<file>: the 1-seat plain runs also write, per prompt, in order: int32 P, n_gen,
@@ -348,8 +351,17 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot write %s\n", dump_path);
         return 1;
     }
+    int wins[8], nw = parse_list(getenv("PN_Q4_MTP_BENCH_WIN") ? getenv("PN_Q4_MTP_BENCH_WIN") : "0",
+                                 wins, 8);
+    for (int wi = 0; wi < nw; wi++)
     for (int si = 0; si < ns; si++) {
         const int N = seats[si], R = (b.np + N - 1) / N;   /* rounds: every prompt once */
+        pn_qwen4exp_cuda_set_mtp_hist(b.g, wins[wi], wins[wi] < 0);
+        char wt[24] = "", wk[24] = "";   /* line tag and Assay key prefix per history mode */
+        if (nw > 1) {
+            snprintf(wt, sizeof(wt), "W=%d ", wins[wi]);
+            snprintf(wk, sizeof(wk), "w%s%d_", wins[wi] < 0 ? "m" : "", wins[wi] < 0 ? -wins[wi] : wins[wi]);
+        }
         double tp = 0;
         spec_stats acc_st[DMAX];
         int diff[DMAX] = { 0 }, ok = 1;
@@ -357,7 +369,7 @@ int main(int argc, char **argv) {
         double pf_plain = 0, pf_spec = 0;
         for (b.round = 0; ok && b.round < R; b.round++) {
             b.prefill_s = 0;
-            const double t = plain(&b, N, ids_plain, dump);
+            const double t = plain(&b, N, ids_plain, wi == 0 ? dump : NULL);
             pf_plain += b.prefill_s;
             ok = t >= 0;
             tp += t;
@@ -385,18 +397,18 @@ int main(int argc, char **argv) {
             }
             pf_spec += b.prefill_s;
         }
-        printf("PREFILL N=%d plain_ms=%.1f spec_ms=%.1f (per round, %d spec arms)\n", N,
+        printf("%sPREFILL N=%d plain_ms=%.1f spec_ms=%.1f (per round, %d spec arms)\n", wt, N,
                1e3 * pf_plain / R, 1e3 * pf_spec / R, nd);
-        printf("@assay result n%d_prefill_plain_ms=%.1f\n", N, 1e3 * pf_plain / R);
+        printf("@assay result %sn%d_prefill_plain_ms=%.1f\n", wk, N, 1e3 * pf_plain / R);
         if (!ok) {
             printf("N=%d failed (round %d)\n", N, b.round);
             fail = 1;
             continue;
         }
         const double toks = (double)N * (double)b.n_gen * (double)R, plain_tps = toks / tp;
-        printf("PLAIN N=%d rounds=%d ms/step=%.2f agg_tok/s=%.2f\n", N, R,
+        printf("%sPLAIN N=%d rounds=%d ms/step=%.2f agg_tok/s=%.2f\n", wt, N, R,
                1e3 * tp / ((double)b.n_gen * (double)R), plain_tps);
-        printf("@assay result n%d_plain_tps=%.3f\n", N, plain_tps);
+        printf("@assay result %sn%d_plain_tps=%.3f\n", wk, N, plain_tps);
         for (int di = 0; di < nd; di++) {
             const int d = depths[di];
             const spec_stats *st = &acc_st[di];
@@ -405,16 +417,16 @@ int main(int argc, char **argv) {
             for (int j = 0; j < d; j++)
                 snprintf(acc + strlen(acc), sizeof(acc) - strlen(acc), "%s%.3f", j ? "/" : "",
                          st->reached[j] ? (double)st->kept[j] / (double)st->reached[j] : 0.0);
-            printf("SPEC N=%d d=%d agg_tok/s=%.2f speedup=%.3f tok/seat_cycle=%.3f acc=%s draft_ms=%.2f "
-                   "verify_ms=%.2f commit_ms=%.2f cycles=%ld\n", N, d, tps, tps / plain_tps,
+            printf("%sSPEC N=%d d=%d agg_tok/s=%.2f speedup=%.3f tok/seat_cycle=%.3f acc=%s draft_ms=%.2f "
+                   "verify_ms=%.2f commit_ms=%.2f cycles=%ld\n", wt, N, d, tps, tps / plain_tps,
                    (double)st->rows / cyc / (double)N, acc, 1e3 * st->draft_s / cyc,
                    1e3 * st->verify_s / cyc, 1e3 * st->commit_s / cyc, st->cycles);
-            printf("LOSSLESS N=%d d=%d %s (%d of %.0f ids differ)\n", N, d, diff[di] ? "FAIL" : "PASS",
+            printf("%sLOSSLESS N=%d d=%d %s (%d of %.0f ids differ)\n", wt, N, d, diff[di] ? "FAIL" : "PASS",
                    diff[di], toks);
-            printf("@assay result n%d_d%d_spec_tps=%.3f n%d_d%d_speedup=%.4f n%d_d%d_tok_per_seat_cycle=%.4f "
-                   "n%d_d%d_acc1=%.4f n%d_d%d_diff=%d\n", N, d, tps, N, d, tps / plain_tps, N, d,
-                   (double)st->rows / cyc / (double)N, N, d,
-                   st->reached[0] ? (double)st->kept[0] / (double)st->reached[0] : 0.0, N, d, diff[di]);
+            printf("@assay result %sn%d_d%d_spec_tps=%.3f %sn%d_d%d_speedup=%.4f %sn%d_d%d_tok_per_seat_cycle=%.4f "
+                   "%sn%d_d%d_acc1=%.4f %sn%d_d%d_diff=%d\n", wk, N, d, tps, wk, N, d, tps / plain_tps, wk, N, d,
+                   (double)st->rows / cyc / (double)N, wk, N, d,
+                   st->reached[0] ? (double)st->kept[0] / (double)st->reached[0] : 0.0, wk, N, d, diff[di]);
             fail |= diff[di] != 0;
         }
     }
