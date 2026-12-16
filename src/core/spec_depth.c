@@ -54,6 +54,19 @@ static const double k_dense_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.000710, 0
 static const double k_dense_plain_c = 154.0, k_dense_plain_s = 0.000710;
 static const double k_dense_draft = 8.2;
 
+/* Qwen4-35B-A3B on K80 dies 4-9 (2 TP2 stages + 2 engram dies with the MTP head; pinned 2505/875,
+ * f16 KV), ~1.8k positions: the engine bench's verify of 2 / 3 / 4 rows 62.7 / 81.1 / 93.1 ms
+ * (j-20261215-5474) plus the serve's full-row draws, ~2 ms a row (served d1 verify + draw + commit
+ * 66.3-67.5 ms, j-20261215-6370); the served solo plain step 43.0-46.4 ms; a draft pass 7.5 ms, each
+ * next 4.8 ms. Slopes: the plain step's (catalog decode 22.4 / 20.4 tok/s at 1.8k / 8k), per row.
+ * One row is the plain step's cost (D = 0 is the plain step in the serve); five never run (a Qwen4
+ * verify carries at most 4 rows). */
+static const double k_q4_verify_c[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 };
+static const double k_q4_verify_s[PN_SPEC_DEPTH_MAX + 2] = { 0.0, 0.0007, 0.0014, 0.0021, 0.0028,
+                                                             0.0 };
+static const double k_q4_plain_c = 43.3, k_q4_plain_s = 0.0007;
+static const double k_q4_draft_first = 7.5, k_q4_draft_next = 4.8;
+
 /* QWEN35_SPEC_COST="c1,s1;...;c5,s5;plain_c,plain_s;draft_first,draft_next" */
 static void spec_depth_env_costs(pn_spec_depth *c)
 {
@@ -153,10 +166,23 @@ void pn_spec_depth_dense_priors(pn_spec_depth *c)
     c->draft_next = k_dense_draft;
 }
 
+void pn_spec_depth_qwen4_priors(pn_spec_depth *c)
+{
+    c->qwen4 = 1;
+    if (c->env_costs)
+        return;
+    memcpy(c->verify_c, k_q4_verify_c, sizeof(k_q4_verify_c));
+    memcpy(c->verify_s, k_q4_verify_s, sizeof(k_q4_verify_s));
+    c->plain_c = k_q4_plain_c;
+    c->plain_s = k_q4_plain_s;
+    c->draft_first = k_q4_draft_first;
+    c->draft_next = k_q4_draft_next;
+}
+
 void pn_spec_depth_d0_is_plain(pn_spec_depth *c)
 {
     c->d0_plain = 1;
-    if (!c->env_costs && !c->dense) {
+    if (!c->env_costs && !c->dense && !c->qwen4) {
         c->plain_c = c->refit ? k_refit_slots_c : k_slots_c;
         c->plain_s = c->refit ? k_refit_slots_s : k_slots_s;
     }

@@ -573,6 +573,14 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
         goto fail;
     }
     g->mtp = o->mtp ? 1 : 0;
+    {   /* PN_Q4_MTP_HIST_W=<w>: a prefill of more than w tokens feeds the head only its last w
+         * (0 = every row); PN_Q4_MTP_HIST_ROWS=1: history chunks row by row (the old schedule) */
+        const char *w = getenv("PN_Q4_MTP_HIST_W"), *r = getenv("PN_Q4_MTP_HIST_ROWS");
+        g->mtp_win = w ? atoi(w) : PN_QWEN4EXP_CUDA_MTP_HIST_W;
+        if (g->mtp_win < 0)
+            g->mtp_win = 0;
+        g->mtp_slot_hist = r && r[0] == '1';
+    }
     for (int p = 0; p < o->n_rank; p++) {
         g->layers[p] = calloc((size_t)(hp->n_layer + g->mtp), sizeof(*g->layers[p]));
         if (!g->layers[p])
@@ -933,6 +941,7 @@ int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
         rc |= zero_buffer(q->ring[p]);
     }
     q->mtp_n = 0;
+    q->mtp_off = 0;
     q->mtp_q = 0;
     if (q->mtp_h)
         memset(q->mtp_h, 0, (size_t)hp->hc_count * (size_t)hp->n_embd * sizeof(float));
@@ -955,9 +964,10 @@ int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
 /* n tokens at the next positions as one pass (n <= g->rows): trunk, then the head mixer on
  * every row (its fused combine is each row's pre-head residual) and the lm_head on the last.
  * drain: sync every die at the end (a step, a prefill's last pass; also whenever anything is
- * read back).
+ * read back). Rows hist .. n - 1 join the MTP head's history (n: none, nothing read back for it).
  * 0 or -1; on failure the sequence is broken (exchange counters may be out of step). */
-static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *h, int drain) {
+static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *h, int drain,
+                int hist) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
     const int pos = g->sq->n, last = g->n_stage - 1;
@@ -1001,8 +1011,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
     tap(g, &g->die[last][0], hp->n_layer - 1, g->die[last][0].sc.X[cur], n - 1);
     /* A prefill pass with nothing to read back leaves its last stages running under the next
      * pass's first ones; the call's last pass drains. */
-    /* MTP: every pass's residuals join the head's history (a prefill pass then drains) */
-    float *hm = h ? h : pn_q4c_mtp_hbuf(g);
+    /* MTP: the history rows' residuals join the head's history (a prefill pass then drains) */
+    float *hm = h ? h : hist < n ? pn_q4c_mtp_hbuf(g) : NULL;
     if (drain || logits || hm || g->taps || g->serial_prefill)
         pn_q4c_sync_all(g);
     pn_q4c_slog_lap(g, PN_Q4L_DRAIN);
@@ -1016,7 +1026,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
     pn_q4c_slog_lap(g, PN_Q4L_READ);
     pn_q4c_slog_end(g);
     g->sq->n += n;
-    if (pn_q4c_mtp_take_seq(g, (int)(g->sq - g->seq), tokens, hm, n) != 0)
+    if (hm && hist < n &&
+        pn_q4c_mtp_take_seq(g, (int)(g->sq - g->seq), tokens + hist, hm + (size_t)hist * hcd, n - hist) != 0)
         goto fail;
     return 0;
 
@@ -1035,7 +1046,7 @@ int pn_qwen4exp_cuda_step(pn_qwen4exp_cuda *g, uint32_t token, float *logits, fl
                 token);
         return -1;
     }
-    return pass(g, &token, 1, logits, h, 1);
+    return pass(g, &token, 1, logits, h, 1, 0);
 }
 
 int pn_qwen4exp_cuda_prefill(pn_qwen4exp_cuda *g, const uint32_t *tokens, int n, float *logits,
@@ -1054,10 +1065,13 @@ int pn_qwen4exp_cuda_prefill(pn_qwen4exp_cuda *g, const uint32_t *tokens, int n,
             return -1;
         }
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
+    /* MTP: the rows from `from` on join the head (a window skips the rest: no read-back, no drain) */
+    const int from = pn_q4c_mtp_window(g, n) - g->sq->n;
     for (int off = 0; off < n; off += g->rows) {
         const int c = n - off < g->rows ? n - off : g->rows;
+        const int hist = from - off < 0 ? 0 : from - off > c ? c : from - off;
         if (pass(g, tokens + off, c, off + c == n ? logits : NULL,
-                 h ? h + (size_t)off * hcd : NULL, off + c == n) != 0)
+                 h ? h + (size_t)off * hcd : NULL, off + c == n, hist) != 0)
             return -1;
     }
     return 0;

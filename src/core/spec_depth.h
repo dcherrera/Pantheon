@@ -49,6 +49,7 @@ typedef struct {
     long since_plain;                       /* cycles chosen since the last plain step */
     int env_costs;                          /* QWEN35_SPEC_COST set every prior */
     int dense;                              /* dense-FFN priors (pn_spec_depth_dense_priors) */
+    int qwen4;                              /* Qwen4 priors (pn_spec_depth_qwen4_priors) */
     int refit;                              /* QWEN35_SPEC_REFIT (default on): the 2026-11-26 MoE priors */
 } pn_spec_depth;
 
@@ -77,6 +78,15 @@ void pn_spec_depth_d0_is_plain(pn_spec_depth *c);
  * still wins.
  */
 void pn_spec_depth_dense_priors(pn_spec_depth *c);
+
+/**
+ * Priors for Qwen4 on the K80 (3 boards: 2 TP2 stages + 2 engram dies holding the head) instead
+ * of the qwen35 ones: its verify runs the stateful phases row by row, so a row costs ~0.4 of a
+ * plain step there against ~0.27 for qwen35 (served, j-20261215-6370). Call after
+ * pn_spec_depth_init (before or after pn_spec_depth_d0_is_plain, whose plain prior it keeps);
+ * QWEN35_SPEC_COST still wins.
+ */
+void pn_spec_depth_qwen4_priors(pn_spec_depth *c);
 
 /** Expected tokens per ms when the next verify drafts D tokens at position pos. */
 double pn_spec_depth_rate(const pn_spec_depth *c, int d, int pos);

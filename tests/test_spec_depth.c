@@ -30,6 +30,7 @@ static int g_fail;
  * the plain decode-slots step, ms an MTP draft, the head's conditional acceptance. */
 typedef struct {
     double v_lo[6], v_hi[6], d_lo, d_hi, plain_c, plain_s, draft, acc[PN_SPEC_DEPTH_MAX + 1];
+    int dmax;   /* 0 = PN_SPEC_DEPTH_MAX */
 } q38_world;
 
 /* Today: Qwen3.8-27B Q8_0 on K80 dies 8-11 under TP2 (k80-q38-tp2, k80-q38-dflash2-scout
@@ -80,9 +81,11 @@ static double q38_sim(int fixed, int batched, int dense, int pos0, int *switched
     int pos = pos0, n = 0, plain = 0;
     double ms = 0.0;
 
-    pn_spec_depth_init(&c, PN_SPEC_DEPTH_MAX);
-    if (dense)
+    pn_spec_depth_init(&c, g_w->dmax ? g_w->dmax : PN_SPEC_DEPTH_MAX);
+    if (dense == 1)
         pn_spec_depth_dense_priors(&c);
+    else if (dense == 2)
+        pn_spec_depth_qwen4_priors(&c);
     if (batched)
         pn_spec_depth_d0_is_plain(&c);
     g_rng = 7;
@@ -128,6 +131,46 @@ static double q38_sim(int fixed, int batched, int dense, int pos0, int *switched
         pos += acc + 1;
     }
     return n / (ms / 1e3);
+}
+
+/* Qwen4 on K80 dies 4-9 (the served gate j-20261215-6370 and the engine bench j-5474): verify +
+ * draw + commit of 1..4 rows at ~1.8k, each row ~4.3 ms more by 8k (the plain step's slope), the
+ * served solo plain step, ~6 ms a draft (7.5 first, 4.8 next), at most 3 drafts. Acceptance per
+ * draft as measured: sampled at the real defaults (uncoupled), greedy, a tool turn (24 of 24). */
+static const q38_world q4_sampled = {
+    { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
+    1800, 8000, 43.3, 0.0007, 6.0, { 1.0, 0.60, 0.55, 0.50, 0.5 }, 3 };
+static const q38_world q4_greedy = {
+    { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
+    1800, 8000, 43.3, 0.0007, 6.0, { 1.0, 0.85, 0.72, 0.70, 0.7 }, 3 };
+static const q38_world q4_tool = {
+    { 0.0, 46.0, 65.4, 85.8, 98.4, 1e6 }, { 0.0, 50.3, 74.1, 98.8, 115.8, 1e6 },
+    1800, 8000, 43.3, 0.0007, 6.0, { 1.0, 0.98, 0.98, 0.98, 0.98 }, 3 };
+
+/* The serve's loop (D = 0 the plain step) on Qwen4 with its own priors: never below plain at
+ * sampled acceptance, near the best fixed depth at greedy and tool acceptance. */
+static void test_q4_k80(void)
+{
+    const q38_world *worlds[3] = { &q4_sampled, &q4_greedy, &q4_tool };
+    const char *names[3] = { "sampled", "greedy", "tool" };
+    int sw;
+    for (int w = 0; w < 3; w++) {
+        g_w = worlds[w];
+        for (int pos = 1800; pos <= 8000; pos += 8000 - 1800) {
+            double best = 1e3 * 512 / (512 * q38_plain_ms(pos)), fixed[4] = { best, 0, 0, 0 };
+            for (int d = 1; d <= 3; d++) {
+                fixed[d] = q38_sim(d, 1, 2, pos, &sw);
+                best = fixed[d] > best ? fixed[d] : best;
+            }
+            const double own = q38_sim(-1, 1, 2, pos, &sw), old = q38_sim(-1, 1, 0, pos, &sw);
+            printf("  q4 %s pos=%d: plain %.2f d1 %.2f d2 %.2f d3 %.2f | adaptive own priors %.2f, "
+                   "qwen35 priors %.2f tok/s\n", names[w], pos, fixed[0], fixed[1], fixed[2],
+                   fixed[3], own, old);
+            CHECK(own >= 0.98 * fixed[0], "Qwen4, own priors: never below plain");
+            CHECK(own >= 0.96 * best, "Qwen4, own priors: near the best fixed depth");
+        }
+    }
+    g_w = &q38_tp2_gen;
 }
 
 static void test_q38_k80(void)
@@ -279,6 +322,7 @@ int main(void)
     CHECK(c.verify_c[1] > 130.0 && c.verify_c[5] < 1.2 * c.verify_c[4] && c.plain_c > 130.0 &&
               c.draft_first == 8.2, "dense priors (TP2)");
     test_q38_k80();
+    test_q4_k80();
 
     /* QWEN35_SPEC_REFIT=1: the 11-26 priors. At 19k, Gate 1 acceptance and the serve's extra
      * (~5 ms bind + draw), the old table keeps D = 1 and the refit picks D = 3. */

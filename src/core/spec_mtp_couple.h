@@ -83,6 +83,9 @@ uint32_t pn_mtp_couple_pick(void *ctx, int i, const int *ids, const float *vals,
 /** PN_MTP_PROBE=1? */
 bool pn_mtp_couple_probe_on(void);
 
+/** Print the probe's totals so far (stderr "MTP PROBE ..." lines; also at exit). */
+void pn_mtp_couple_probe_report(void);
+
 /**
  * Probe one reached verify row `row` (< the cycle's drafts): p from the row's top-k pairs
  * under `window` (the window the row draws with), q from draft `row`'s recorded pairs;

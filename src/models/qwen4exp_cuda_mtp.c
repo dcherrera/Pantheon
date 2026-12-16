@@ -36,9 +36,11 @@
 
 #include "qwen4exp_forward_cuda.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "../formats/gguf_dequant.h"
 #include "qwen4exp_cuda_internal.h"
@@ -184,21 +186,26 @@ static int mtp_embed(pn_q4c *g, const uint32_t *tokens, int n) {
     return 0;
 }
 
-/* The rows' greedy tokens over the last nd rows of the head mixer's output m. */
-static int mtp_top1(pn_q4c *g, int n, int nd, uint32_t *out) {
+/* The rows' top k pairs over the last nd rows of the head mixer's output m: ids / vals [nd][k],
+ * full-vocabulary ids, values descending, ties by ascending id (k = 1: the greedy token). Each
+ * vocabulary part's top k (on its die), merged on the host. */
+static int mtp_topk(pn_q4c *g, int n, int nd, int k, int *ids, float *vals) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const int ms = g->n_stage;
     const size_t mo = (size_t)(n - nd) * (size_t)hp->n_embd * sizeof(float);
-    int idx[PN_Q4C_MAX_SEQ];
-    float val[PN_Q4C_MAX_SEQ], best[PN_Q4C_MAX_SEQ];
+    static int idx[FC_PLE_MAX_SHARDS][PN_Q4C_MAX_SEQ * PN_QWEN4EXP_CUDA_MTP_PAIRS];
+    static float val[FC_PLE_MAX_SHARDS][PN_Q4C_MAX_SEQ * PN_QWEN4EXP_CUDA_MTP_PAIRS];
+    int v0[FC_PLE_MAX_SHARDS];
     const int parts = g->side ? g->n_shard : g->n_rank;
+    if (k < 1 || k > PN_QWEN4EXP_CUDA_MTP_PAIRS || nd > PN_Q4C_MAX_SEQ || parts > FC_PLE_MAX_SHARDS)
+        return -1;
     for (int i = 0; i < parts; i++) {
         pn_q4c_die *dv = &g->die[ms][g->side ? 0 : i];
         fc_cuda_ctx *c = g->side ? g->shard[i].ctx : dv->ctx;
         const pn_q4c_weight *w = g->side ? &g->shard[i].lm_head : &g->lm_head[i];
         fc_buffer *lg = g->side ? g->shard[i].slot_logits : dv->slot_logits;
-        const int v0 = g->side ? g->shard[i].vocab_begin : i * g->loc.vocab;
-        const int vn = g->side ? g->shard[i].vocab_end - v0 : g->loc.vocab;
+        v0[i] = g->side ? g->shard[i].vocab_begin : i * g->loc.vocab;
+        const int vn = g->side ? g->shard[i].vocab_end - v0[i] : g->loc.vocab;
         fc_buffer *m = NULL;
         if (g->side && on_shards(g))   /* rank i's head output is on shard i's die */
             m = fc_buffer_offset_view(g->die[ms][i].sc.m, mo);
@@ -212,30 +219,50 @@ static int mtp_top1(pn_q4c *g, int n, int nd, uint32_t *out) {
         fc_buffer *x = m ? m : g->shard[i].slot_m;
         const int rc = x ? pn_q4c_matvec_n(c, w, x, lg, nd) : -1;
         fc_buffer_free_view(m);
-        if (rc != 0 || fc_topk_logits_slots_ctx(c, lg, nd, vn, 1, idx, val) != 0)
+        if (rc != 0 || fc_topk_logits_slots_ctx(c, lg, nd, vn, k, idx[i], val[i]) != 0)
             return -1;
-        for (int t = 0; t < nd; t++)
-            if (i == 0 || val[t] > best[t]) {
-                best[t] = val[t];
-                out[t] = (uint32_t)(v0 + idx[t]);
+    }
+    for (int t = 0; t < nd; t++) {   /* merge the parts' descending lists */
+        int at[FC_PLE_MAX_SHARDS] = { 0 };
+        for (int j = 0; j < k; j++) {
+            int b = -1;
+            for (int i = 0; i < parts; i++) {
+                if (at[i] >= k)
+                    continue;
+                const float v = val[i][t * k + at[i]];
+                const int id = v0[i] + idx[i][t * k + at[i]];
+                if (b < 0 || v > val[b][t * k + at[b]] ||
+                    (v == val[b][t * k + at[b]] && id < v0[b] + idx[b][t * k + at[b]]))
+                    b = i;
             }
+            ids[t * k + j] = v0[b] + idx[b][t * k + at[b]];
+            vals[t * k + j] = val[b][t * k + at[b]];
+            at[b]++;
+        }
     }
     return 0;
 }
 
 /* One MTP pass of n rows (row t: sequence seqs[t], slot pos[t], token tokens[t], its h input row
- * already in every rank's mtp_hin row t). The last nd rows are drafts: their greedy tokens into out
- * and their h_out into mtp_hin rows 0 .. nd - 1 for the next pass. 0 or -1. */
+ * already in every rank's mtp_hin row t). The last nd rows are drafts: their top k pairs into ids /
+ * vals [nd][k] and their h_out into mtp_hin rows 0 .. nd - 1 for the next pass. prefill: every row
+ * is one sequence's at consecutive slots from pos[0], run with the prefill kernels (as a trunk
+ * prefill pass, not row by row). 0 or -1. */
 static int mtp_pass(pn_q4c *g, const int *seqs, const int *pos, const uint32_t *tokens, int n,
-                    int nd, uint32_t *out) {
+                    int nd, int k, int *ids, float *vals, int prefill) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     const int ms = g->n_stage, hc = hp->hc_count;
     const size_t F = sizeof(float), e = (size_t)hp->n_embd, hcd = hcd_floats(g);
     int cur = 0, rc = 0;
+    pn_q4c_seq *sq = g->sq;
     if (pn_q4c_slot_buffers(g) != 0)
         return -1;
-    g->row_seq = seqs;
-    g->row_pos = pos;
+    if (prefill) {   /* the trunk's prefill path on the sequence's own state */
+        g->sq = &g->seq[seqs[0]];
+    } else {
+        g->row_seq = seqs;
+        g->row_pos = pos;
+    }
     for (int p = 0; p < g->n_rank; p++)
         fc_buffer_from_cpu_n(g->die[ms][p].slot_pos, pos, (size_t)n * sizeof(int));
     if (mtp_embed(g, tokens, n) != 0)
@@ -262,7 +289,7 @@ static int mtp_pass(pn_q4c *g, const int *seqs, const int *pos, const uint32_t *
         rc = pn_q4c_mix(g, dv, &g->mtp_head[p], cur, dv->sc.inject[1], NULL, n);
     }
     if (rc == 0 && nd > 0) {
-        rc = mtp_top1(g, n, nd, out);
+        rc = mtp_topk(g, n, nd, k, ids, vals);
         for (int p = 0; rc == 0 && p < g->n_rank; p++) {   /* the next draft step's h */
             pn_q4c_die *dv = &g->die[ms][p];
             fc_buffer_copy_d2d_ctx(dv->ctx, dv->mtp_hin, 0, dv->sc.X[1 - cur],
@@ -271,6 +298,7 @@ static int mtp_pass(pn_q4c *g, const int *seqs, const int *pos, const uint32_t *
     }
     g->row_seq = NULL;
     g->row_pos = NULL;
+    g->sq = sq;
     if (rc != 0) {
         pn_q4c_sync_all(g);
         fprintf(stderr, "qwen4exp cuda: MTP pass of %d rows failed\n", n);
@@ -287,6 +315,62 @@ static void hin_upload(pn_q4c *g, const float *h, int at, int n) {
             fc_buffer_from_cpu_n(v, h, (size_t)n * hb);
         fc_buffer_free_view(v);
     }
+}
+
+static double now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec * 1e3 + (double)ts.tv_nsec * 1e-6;
+}
+
+/* A history pass of rows rows that began at t0 (host wall up to its last launch; the next sync pays
+ * the rest, so the pass is synced here to book its whole cost). */
+static void hist_book(pn_q4c *g, int rows, double t0) {
+    for (int p = 0; p < g->n_rank; p++)
+        fc_sync_ctx(g->die[g->n_stage][p].ctx);
+    g->mtp_hist_ms += now_ms() - t0;
+    g->mtp_hist_rows += rows;
+    g->mtp_hist_passes++;
+}
+
+void pn_qwen4exp_cuda_mtp_hist_stats(const pn_qwen4exp_cuda *g, long *rows, long *passes,
+                                     long *skipped, double *ms) {
+    if (rows)
+        *rows = g ? g->mtp_hist_rows : 0;
+    if (passes)
+        *passes = g ? g->mtp_hist_passes : 0;
+    if (skipped)
+        *skipped = g ? g->mtp_hist_skipped : 0;
+    if (ms)
+        *ms = g ? g->mtp_hist_ms : 0.0;
+}
+
+int pn_q4c_mtp_window(pn_q4c *g, int n) {
+    pn_q4c_seq *q = g->sq;
+    if (!g->mtp)
+        return q->n + n;
+    if (g->mtp_win <= 0 || n <= g->mtp_win)
+        return q->n;
+    /* the head starts over at the window, as if the sequence began there: its slots from 0, the h
+     * before its first row zero, the indexer's open block empty (its KV and pooled keys are read
+     * only below the slot, all of which the window writes) */
+    const int from = q->n + n - g->mtp_win;
+    const size_t rb = raw_bytes(g);
+    char zero[4096];
+    memset(zero, 0, sizeof(zero));
+    for (int p = 0; p < g->n_rank; p++)
+        for (size_t at = 0; at < rb; at += sizeof(zero)) {
+            fc_buffer *v = fc_buffer_offset_view(q->st[p][g->m->hp.n_layer].raw_ring, at);
+            if (v)
+                fc_buffer_from_cpu_n(v, zero, rb - at < sizeof(zero) ? rb - at : sizeof(zero));
+            fc_buffer_free_view(v);
+        }
+    g->mtp_hist_skipped += from - (q->mtp_off + q->mtp_n + q->mtp_q);
+    q->mtp_q = 0;
+    q->mtp_n = 0;
+    q->mtp_off = from;
+    memset(q->mtp_h, 0, hcd_floats(g) * sizeof(float));
+    return from;
 }
 
 /* Every sequence's queued rows in one pass (no drafts). 0 or -1. */
@@ -309,9 +393,11 @@ static int mtp_flush_all(pn_q4c *g) {
         fprintf(stderr, "qwen4exp cuda: MTP: %d queued rows exceed a pass of %d\n", r, g->rows);
         return -1;
     }
+    const double t0 = now_ms();
     hin_upload(g, g->mtp_host, 0, r);
-    if (mtp_pass(g, rseq, rpos, rtok, r, 0, NULL) != 0)
+    if (mtp_pass(g, rseq, rpos, rtok, r, 0, 0, NULL, NULL, 0) != 0)
         return -1;
+    hist_book(g, r, t0);
     for (int i = 0; i < g->n_seq; i++) {
         g->seq[i].mtp_n += g->seq[i].mtp_q;
         g->seq[i].mtp_q = 0;
@@ -324,7 +410,7 @@ static int mtp_flush_all(pn_q4c *g) {
 static int take_one(pn_q4c *g, int seq, const uint32_t *tokens, const float *h, int n) {
     pn_q4c_seq *q = &g->seq[seq];
     const size_t hcd = hcd_floats(g), hb = hcd * sizeof(float);
-    if (q->mtp_n + q->mtp_q + n > g->cap) {
+    if (q->mtp_off + q->mtp_n + q->mtp_q + n > g->cap) {
         fprintf(stderr, "qwen4exp cuda: MTP history past the cap\n");
         return -1;
     }
@@ -348,11 +434,13 @@ static int take_one(pn_q4c *g, int seq, const uint32_t *tokens, const float *h, 
             seqs[j] = seq;
             pos[j] = q->mtp_n + j;
         }
+        const double t0 = now_ms();
         hin_upload(g, q->mtp_h, 0, 1);   /* row 0: the h before this pass's first token */
         if (c > 1)
             hin_upload(g, h + (size_t)off * hcd, 1, c - 1);
-        if (mtp_pass(g, seqs, pos, tokens + off, c, 0, NULL) != 0)
+        if (mtp_pass(g, seqs, pos, tokens + off, c, 0, 0, NULL, NULL, !g->mtp_slot_hist) != 0)
             return -1;
+        hist_book(g, c, t0);
         q->mtp_n += c;
         memcpy(q->mtp_h, h + (size_t)(off + c - 1) * hcd, hb);
     }
@@ -380,19 +468,33 @@ int pn_q4c_mtp_take(pn_q4c *g, const int *seqs, const uint32_t *tokens, const fl
 
 float *pn_q4c_mtp_hbuf(pn_q4c *g) { return g->mtp ? g->mtp_hbuf : NULL; }
 
-int pn_qwen4exp_cuda_mtp_draft(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t *seeds, int n,
-                               int depth, uint32_t *drafts) {
+/* The token draft k chains on for row t of a pass's pairs (k = pairs per row): the caller's pick,
+ * else the argmax; confs[k] = the argmax's softmax over the top 8. */
+static uint32_t draft_choose(const pn_qwen4exp_cuda_draft_opts *o, int i, const int *ids,
+                             const float *vals, int k) {
+    if (o && o->confs) {
+        double z = 0.0;
+        for (int j = 0; j < k && j < 8; j++)
+            z += exp((double)(vals[j] - vals[0]));
+        o->confs[i] = (float)(1.0 / z);
+    }
+    return o && o->pick ? o->pick(o->pick_ctx, i, ids, vals, k) : (uint32_t)ids[0];
+}
+
+/* Drafts for n sequences (o: n = 1 only). Returns the drafts made per sequence, or -1. */
+static int draft_run(pn_q4c *g, const int *seqs, const uint32_t *seeds, int n, int depth,
+                     uint32_t *drafts, const pn_qwen4exp_cuda_draft_opts *o) {
     const pn_qwen4exp_hparams *hp = g ? &g->m->hp : NULL;
     if (!g || !g->mtp || !seqs || !seeds || !drafts || n < 1 || n > PN_Q4C_MAX_SEQ || depth < 1 ||
-        depth >= PN_Q4C_VSEQ_ROWS || pn_q4c_pipe_refuse(g, "MTP draft"))
+        depth >= PN_Q4C_VSEQ_ROWS || (o && n != 1) || pn_q4c_pipe_refuse(g, "MTP draft"))
         return -1;
     for (int i = 0; i < n; i++) {
         const pn_q4c_seq *q = seqs[i] >= 0 && seqs[i] < g->n_seq ? &g->seq[seqs[i]] : NULL;
-        if (!q || q->broken || q->mtp_n + q->mtp_q != q->n || q->n + depth > g->cap ||
+        if (!q || q->broken || q->mtp_off + q->mtp_n + q->mtp_q != q->n || q->n + depth > g->cap ||
             seeds[i] >= (uint32_t)hp->n_vocab) {
-            fprintf(stderr, "qwen4exp cuda: MTP draft: sequence %d refused (head at %d + %d queued, "
-                    "sequence at %d)\n", seqs[i], q ? q->mtp_n : -1, q ? q->mtp_q : -1,
-                    q ? q->n : -1);
+            fprintf(stderr, "qwen4exp cuda: MTP draft: sequence %d refused (head at %d + %d queued "
+                    "from %d, sequence at %d)\n", seqs[i], q ? q->mtp_n : -1, q ? q->mtp_q : -1,
+                    q ? q->mtp_off : -1, q ? q->n : -1);
             return -1;
         }
     }
@@ -404,10 +506,13 @@ int pn_qwen4exp_cuda_mtp_draft(pn_qwen4exp_cuda *g, const int *seqs, const uint3
             return -1;
         queued = 0;
     }
+    const int k = o ? PN_QWEN4EXP_CUDA_MTP_PAIRS : 1;
     const size_t hcd = hcd_floats(g), hb = hcd * sizeof(float), rb = raw_bytes(g);
     const int rows = queued + n, ms = g->n_stage;
     int *rseq = malloc((size_t)rows * sizeof(int)), *rpos = malloc((size_t)rows * sizeof(int));
-    uint32_t *rtok = malloc((size_t)rows * sizeof(uint32_t)), out[PN_Q4C_MAX_SEQ];
+    uint32_t *rtok = malloc((size_t)rows * sizeof(uint32_t));
+    int ids[PN_Q4C_MAX_SEQ * PN_QWEN4EXP_CUDA_MTP_PAIRS];
+    float vals[PN_Q4C_MAX_SEQ * PN_QWEN4EXP_CUDA_MTP_PAIRS];
     int rc = rseq && rpos && rtok ? 0 : -1;
     /* pass 0: every queued row, then one draft row per sequence (seed, h of its last token) */
     int r = 0;
@@ -423,35 +528,44 @@ int pn_qwen4exp_cuda_mtp_draft(pn_qwen4exp_cuda *g, const int *seqs, const uint3
     for (int i = 0; rc == 0 && i < n; i++, r++) {
         const pn_q4c_seq *q = &g->seq[seqs[i]];
         rseq[r] = seqs[i];
-        rpos[r] = q->n;
+        rpos[r] = q->n - q->mtp_off;
         rtok[r] = seeds[i];
         memcpy(g->mtp_host + (size_t)r * hcd, q->mtp_h, hb);
     }
     if (rc == 0) {
         hin_upload(g, g->mtp_host, 0, rows);
-        rc = mtp_pass(g, rseq, rpos, rtok, rows, n, out);
+        rc = mtp_pass(g, rseq, rpos, rtok, rows, n, k, ids, vals, 0);
     }
     for (int i = 0; rc == 0 && i < n; i++) {
         pn_q4c_seq *q = &g->seq[seqs[i]];
         q->mtp_n += q->mtp_q;
         q->mtp_q = 0;
-        drafts[(size_t)i * (size_t)depth] = out[i];
+        drafts[(size_t)i * (size_t)depth] = draft_choose(o, 0, ids + (size_t)i * k, vals + (size_t)i * k, k);
     }
+    int made = 1;
+    if (rc == 0 && o && o->more && depth > 1 && !o->more(o->more_ctx, 1, o->confs ? o->confs[0] : 1.0f))
+        depth = 1;
     /* later steps wrap the indexer's raw ring over kept slots: keep it, put it back after */
     const int il = hp->n_layer;
     for (int i = 0; rc == 0 && depth > 1 && i < n; i++)
         for (int p = 0; p < g->n_rank; p++)
             fc_buffer_copy_d2d_ctx(g->die[ms][p].ctx, g->die[ms][p].vraw, (size_t)i * rb,
                                    g->seq[seqs[i]].st[p][il].raw_ring, 0, rb);
-    for (int k = 1; rc == 0 && k < depth; k++) {
+    for (int step = 1; rc == 0 && step < depth; step++) {
         for (int i = 0; i < n; i++) {
             rseq[i] = seqs[i];
-            rpos[i] = g->seq[seqs[i]].n + k;
-            rtok[i] = drafts[(size_t)i * (size_t)depth + (size_t)(k - 1)];
+            rpos[i] = g->seq[seqs[i]].n - g->seq[seqs[i]].mtp_off + step;
+            rtok[i] = drafts[(size_t)i * (size_t)depth + (size_t)(step - 1)];
         }
-        rc = mtp_pass(g, rseq, rpos, rtok, n, n, out);
+        rc = mtp_pass(g, rseq, rpos, rtok, n, n, k, ids, vals, 0);
         for (int i = 0; rc == 0 && i < n; i++)
-            drafts[(size_t)i * (size_t)depth + (size_t)k] = out[i];
+            drafts[(size_t)i * (size_t)depth + (size_t)step] =
+                draft_choose(o, step, ids + (size_t)i * k, vals + (size_t)i * k, k);
+        if (rc == 0)
+            made = step + 1;
+        if (rc == 0 && o && o->more && step + 1 < depth &&
+            !o->more(o->more_ctx, step + 1, o->confs ? o->confs[step] : 1.0f))
+            break;
     }
     for (int i = 0; rc == 0 && depth > 1 && i < n; i++)
         for (int p = 0; p < g->n_rank; p++)
@@ -460,7 +574,18 @@ int pn_qwen4exp_cuda_mtp_draft(pn_qwen4exp_cuda *g, const int *seqs, const uint3
     free(rseq);
     free(rpos);
     free(rtok);
-    return rc;
+    return rc == 0 ? made : -1;
+}
+
+int pn_qwen4exp_cuda_mtp_draft(pn_qwen4exp_cuda *g, const int *seqs, const uint32_t *seeds, int n,
+                               int depth, uint32_t *drafts) {
+    return draft_run(g, seqs, seeds, n, depth, drafts, NULL) == depth ? 0 : -1;
+}
+
+int pn_qwen4exp_cuda_mtp_draft_ex(pn_qwen4exp_cuda *g, int seq, uint32_t seed, int depth,
+                                  uint32_t *drafts, const pn_qwen4exp_cuda_draft_opts *o) {
+    static const pn_qwen4exp_cuda_draft_opts none = { 0 };
+    return draft_run(g, &seq, &seed, 1, depth, drafts, o ? o : &none);
 }
 
 #endif /* USE_CUDA */

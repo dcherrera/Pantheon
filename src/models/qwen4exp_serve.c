@@ -628,6 +628,38 @@ int pn_qwen4exp_mtp_draft(pn_model *model, pn_state *state, uint32_t seed, int k
 #endif
 }
 
+int pn_qwen4exp_mtp_draft_pick(pn_model *model, pn_state *state, uint32_t seed, int k,
+                               uint32_t *drafts, float *confs,
+                               int (*more)(void *ctx, int drafted, float conf), void *more_ctx,
+                               uint32_t (*pick)(void *ctx, int i, const int *ids, const float *vals,
+                                                int n),
+                               void *pick_ctx) {
+#ifdef USE_CUDA
+    pn_qwen4exp_engine *e;
+    const int i = pn_qwen4exp_mtp_ready(model) ? owned(model, state, "MTP draft", &e) : -1;
+    const pn_qwen4exp_cuda_draft_opts o = { pick, pick_ctx, more, more_ctx, confs };
+    return i < 0 ? -1 : pn_qwen4exp_cuda_mtp_draft_ex(e->cuda, i, seed, k, drafts, &o);
+#else
+    (void)model, (void)state, (void)seed, (void)k, (void)drafts, (void)confs, (void)more;
+    (void)more_ctx, (void)pick, (void)pick_ctx;
+    return -1;
+#endif
+}
+
+void pn_qwen4exp_mtp_hist_stats(const pn_model *model, long *rows, long *passes, long *skipped,
+                                double *ms) {
+#ifdef USE_CUDA
+    const pn_qwen4exp_engine *e = pn_qwen4exp_mtp_ready(model) ? model->weights : NULL;
+    pn_qwen4exp_cuda_mtp_hist_stats(e ? e->cuda : NULL, rows, passes, skipped, ms);
+#else
+    (void)model;
+    if (rows) *rows = 0;
+    if (passes) *passes = 0;
+    if (skipped) *skipped = 0;
+    if (ms) *ms = 0.0;
+#endif
+}
+
 void pn_qwen4exp_arm_sampler(const pn_model *model, pn_state *state, pn_sampling_params *sp,
                              float *row) {
     if (!sp || !pn_qwen4exp_topk_rows(model))

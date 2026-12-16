@@ -17,6 +17,8 @@
  *             tokens; with PN_Q4_MTP_TEST_RED=accept the loop keeps every draft unchecked and must
  *             differ (the gate's red, run by tests/host/qwen4exp_mtp_cuda_red.sh with the engine's
  *             PN_Q4_VERIFY_RED arms);
+ *   window  - a handle with a prefill window (PN_Q4_MTP_HIST_W) drafts as the CPU block fed only
+ *             each long prompt's last tokens;
  *   layouts - one die, and 2 TP2 stages + 2 engram dies (devices from QWEN4EXP_G3_DEVICES); KV fp32,
  *             f16, Q8_0.
  * Build (CUDA host): make USE_CUDA=1 tests/test_qwen4exp_mtp_cuda
@@ -251,9 +253,11 @@ static int greedy_pair(pn_qwen4exp_cuda *g, int depth, uint32_t *ids_plain, uint
 
 /* MTP drafts vs the CPU block, along conversation c's tokens: at every position after the prompt
  * the K80 drafts depth 3 from (seed = the conversation's next token); the CPU session + CPU MTP
- * do the same. Counts drafts equal, near ties (CPU top-2 gap < tie) and real misses. */
-static void drafts_vs_cpu(pn_qwen4exp_cuda *g, const pn_qwen4exp_model *m, int c, int *same,
-                          int *ties, int *miss) {
+ * do the same. Counts drafts equal, near ties (CPU top-2 gap < tie) and real misses. win > 0: the
+ * handle's prefill window (PN_Q4_MTP_HIST_W); a prompt longer than win feeds the head only its last
+ * win tokens, from slot 0 with a zero h, so the CPU block starts there too. */
+static void drafts_vs_cpu(pn_qwen4exp_cuda *g, const pn_qwen4exp_model *m, int c, int win,
+                          int *same, int *ties, int *miss) {
     enum { D = 3 };
     static float h[(MAX_PROMPT + N_AFTER) * HCD], lg[V], ho[HCD];
     const int L = PROMPT_LEN[c];
@@ -269,9 +273,12 @@ static void drafts_vs_cpu(pn_qwen4exp_cuda *g, const pn_qwen4exp_model *m, int c
         return;
     }
     float zero[HCD] = { 0 };
+    const int from = win > 0 && L > win ? L - win : 0;
     for (int t = 0; t < L; t++) {   /* CPU trunk h and MTP catch-up: slot t = (t_t, h_{t-1}) */
         if (pn_qwen4exp_session_step(s, ids[t], NULL, h + (size_t)t * HCD) != 0 ||
-            pn_qwen4exp_mtp_step(mt, ids[t], t ? h + (size_t)(t - 1) * HCD : zero, NULL, NULL) != 0) {
+            (t >= from &&
+             pn_qwen4exp_mtp_step(mt, ids[t], t > from ? h + (size_t)(t - 1) * HCD : zero, NULL,
+                                  NULL) != 0)) {
             (*miss)++;
             goto out;
         }
@@ -307,7 +314,7 @@ static void drafts_vs_cpu(pn_qwen4exp_cuda *g, const pn_qwen4exp_model *m, int c
         }
         /* drop the CPU draft slots, then commit position p on both (a plain step) */
         static float hp[HCD];
-        if (pn_qwen4exp_mtp_truncate(mt, p) != 0 ||
+        if (pn_qwen4exp_mtp_truncate(mt, p - from) != 0 ||
             pn_qwen4exp_session_step(s, ids[p], NULL, h + (size_t)p * HCD) != 0 ||
             pn_qwen4exp_mtp_step(mt, ids[p], h + (size_t)(p - 1) * HCD, NULL, NULL) != 0 ||
             pn_qwen4exp_cuda_step(g, ids[p], NULL, hp) != 0) {
@@ -360,7 +367,7 @@ static void layout_checks(pn_qwen4exp_cuda *g, conv_ref *ref, const pn_qwen4exp_
     /* drafts vs the CPU block */
     int same = 0, ties = 0, miss = 0;   /* fp32 KV: the CPU block's numerics */
     for (int c = 0; kv_type == PN_QWEN4EXP_KV_FP32 && c < N_CONV; c++)
-        drafts_vs_cpu(g, m, c, &same, &ties, &miss);
+        drafts_vs_cpu(g, m, c, 0, &same, &ties, &miss);
     printf("  drafts vs CPU MTP: %d equal, %d near ties, %d differ\n", same, ties, miss);
     ASSERT_INT_EQ(miss, 0);
     ASSERT_TRUE(kv_type != PN_QWEN4EXP_KV_FP32 || same > 0);
@@ -415,6 +422,36 @@ static void run_layout(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
     ASSERT_TRUE(ok);
 }
 
+/* The prefill window: a handle whose head takes only a prompt's last WIN tokens drafts as the CPU
+ * block fed those (WIN 16: prompts 23 and 41 take the window; 16 rows run as one prefill-kernel
+ * history pass, 5 and 9 take every row, 9 of them as a prefill-kernel pass too). */
+#define WIN 16
+static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int n_engram) {
+    const pn_qwen4exp_cuda_opts o = layout(n_stage, n_rank, n_engram, PN_QWEN4EXP_KV_FP32);
+    char w[16];
+    snprintf(w, sizeof(w), "%d", WIN);
+    setenv("PN_Q4_MTP_HIST_W", w, 1);
+    pn_qwen4exp_cuda *g = pn_qwen4exp_cuda_new(m, &o);
+    unsetenv("PN_Q4_MTP_HIST_W");
+    ASSERT_NOT_NULL(g);
+    if (!g)
+        return;
+    int same = 0, ties = 0, miss = 0;
+    long skipped = 0;
+    if (pn_qwen4exp_cuda_seqs(g, 1) == 0)
+        for (int c = 0; c < N_CONV; c++)
+            drafts_vs_cpu(g, m, c, WIN, &same, &ties, &miss);
+    else
+        miss++;
+    pn_qwen4exp_cuda_mtp_hist_stats(g, NULL, NULL, &skipped, NULL);
+    printf("  layout %dx%d+%d, window %d: drafts vs CPU MTP %d equal, %d near ties, %d differ; "
+           "prompt rows skipped %ld\n", n_stage, n_rank, n_engram, WIN, same, ties, miss, skipped);
+    ASSERT_INT_EQ(miss, 0);
+    ASSERT_TRUE(same > 0);
+    ASSERT_INT_EQ(skipped, (PROMPT_LEN[1] - WIN) + (PROMPT_LEN[2] - WIN));
+    pn_qwen4exp_cuda_free(g);
+}
+
 static void test_refuse_shadowed(const pn_qwen4exp_model *m) {
     const pn_qwen4exp_cuda_opts o = layout(1, 1, 0, PN_QWEN4EXP_KV_Q8W);
     pn_qwen4exp_cuda *g = pn_qwen4exp_cuda_new(m, &o);
@@ -442,6 +479,8 @@ static void test_layouts(void) {
             run_layout(m, 1, 1, 0, kv);
             run_layout(m, 2, 2, 2, kv);
         }
+        run_window(m, 1, 1, 0);
+        run_window(m, 2, 2, 2);
         test_refuse_shadowed(m);
     } else {
         ASSERT_TRUE(0);

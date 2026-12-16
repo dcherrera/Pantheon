@@ -58,6 +58,18 @@ bool sg_mtp_cuda_available(pn_model *model)
 /* Qwen4: a verify carries at most 4 rows (the seed + 3 drafts; the indexer's raw ring of 4). */
 #define Q4_DMAX 3
 
+/* PN_Q4_MTP_PRIORS (default on; "0" = the qwen35 priors scaled by the running ratio): the
+ * controller prices a Qwen4 cycle with Qwen4's own measured verify / plain / draft costs. */
+static bool q4_own_priors_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("PN_Q4_MTP_PRIORS");
+        v = !(e && atoi(e) == 0);
+    }
+    return v;
+}
+
 int sg_mtp_cuda_begin(sg_mtp_cuda *mtp, const pn_model *model, int max_recent)
 {
     uint32_t *keep = mtp->recent;
@@ -75,10 +87,15 @@ int sg_mtp_cuda_begin(sg_mtp_cuda *mtp, const pn_model *model, int max_recent)
     if (!mtp->recent)
         return -1;
     mtp->max_recent = max_recent;
+    mtp->model = model;
+    pn_qwen4exp_mtp_hist_stats(model, &mtp->hist_rows0, &mtp->hist_passes0, &mtp->hist_skipped0,
+                               &mtp->hist_ms0);
     const int dmax = mtp_cuda_dmax();
     pn_spec_depth_init(&mtp->depth, pn_qwen4exp_owns_state(model) && dmax > Q4_DMAX ? Q4_DMAX : dmax);
     if (pn_qwen35moe_dense_ffn(model))
         pn_spec_depth_dense_priors(&mtp->depth);
+    else if (pn_qwen4exp_owns_state(model) && q4_own_priors_on())
+        pn_spec_depth_qwen4_priors(&mtp->depth);
     return 0;
 }
 
@@ -96,6 +113,18 @@ static int mtp_cuda_more(void *ctx, int drafted, float conf)
     return pn_spec_depth_more(&m->mtp->depth, m->pos, drafted, m->mtp->confs);
 }
 
+/* PN_Q4_MTP_CUT (default on; "0" = off): a Qwen4 cycle stops drafting where the controller's
+ * confidence model says a deeper draft does not pay (mtp_cuda_more), as qwen35's does. */
+static bool q4_cut_on(void)
+{
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("PN_Q4_MTP_CUT");
+        v = !(e && atoi(e) == 0);
+    }
+    return v;
+}
+
 /* Up to d drafts after `seed`, cut before the first stop token. Returns the count (0 when
  * the head could not draft: the cycle is then a one-row verify). A sampled request's drafts
  * are coupled to the uniforms their rows will draw with (spec_mtp_couple.h); the window row
@@ -106,14 +135,24 @@ static int mtp_cuda_drafts(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, u
 {
     mtp_cuda_more_ctx more = { .mtp = mtp, .pos = state->pos };
     double t0 = sg_mtp_cuda_now_ms();
-    if (pn_qwen4exp_owns_state(model)) {   /* Qwen4: d greedy drafts, no coupling or confidence cut */
-        const int n = pn_qwen4exp_mtp_draft(model, state, seed, d, drafts);
+    if (pn_qwen4exp_owns_state(model)) {   /* Qwen4: as qwen35, coupled and confidence-cut */
+        /* the verify draws full rows (q4_spec_step): the plain step's top-k refill is not in them */
+        int (*dense)(void *, float *, int) = params ? params->dense_row : NULL;
+        if (params)
+            params->dense_row = NULL;
+        const bool coupled = pn_mtp_couple_begin(&mtp->couple, params, recent, n_recent,
+                                                 mtp->max_recent, model->config.n_vocab, d);
+        if (params)
+            params->dense_row = dense;
+        const bool pick = coupled || pn_mtp_couple_probe_on();
+        const int n = pn_qwen4exp_mtp_draft_pick(model, state, seed, d, drafts, mtp->confs,
+                                                 q4_cut_on() ? mtp_cuda_more : NULL, &more,
+                                                 pick ? pn_mtp_couple_pick : NULL,
+                                                 pick ? &mtp->couple : NULL);
         if (n < 1) {
             mtp->draft_failures++;
             return 0;
         }
-        for (int i = 0; i < n; i++)
-            mtp->confs[i] = 1.0f;
         mtp->ms_draft += sg_mtp_cuda_now_ms() - t0;
         pn_spec_depth_observe_draft(&mtp->depth, n, sg_mtp_cuda_now_ms() - t0);
         for (int i = 0; i < n; i++)
@@ -192,9 +231,29 @@ static int q4_fetch_row(void *ctx, int row, float *out)
  * through pn_sample_next_token with the request's sampler, RNG and repeat window; under a tool
  * grammar through pn_mtp_draw_rows_grammar_short, dense), the drafts kept up to the first that
  * differs from its row's draw, the seed + kept drafts committed. Returns the emitted count, or -1. */
+/* The k largest of a full row, descending, ties by ascending id (the probe's p). */
+static int q4_row_top(const float *row, int n_vocab, int k, int *ids, float *vals)
+{
+    int m = 0;
+    for (int v = 0; v < n_vocab; v++) {
+        if (m == k && !(row[v] > vals[k - 1]))
+            continue;
+        int j = m < k ? m++ : k - 1;
+        while (j > 0 && row[v] > vals[j - 1]) {
+            ids[j] = ids[j - 1];
+            vals[j] = vals[j - 1];
+            j--;
+        }
+        ids[j] = v;
+        vals[j] = row[v];
+    }
+    return m;
+}
+
 static int q4_spec_step(pn_model *model, pn_state *state, uint32_t seed, const uint32_t *drafts,
                         int nd, uint32_t *emit, pn_sampling_params *params, uint32_t *recent,
-                        int *n_recent, int repeat_window, pn_cuda_spec_step_stats *stats)
+                        int *n_recent, int repeat_window, const pn_mtp_couple *couple,
+                        pn_cuda_spec_step_stats *stats)
 {
     uint32_t toks[Q4_DMAX + 1];
     float *rows = NULL;
@@ -226,8 +285,15 @@ static int q4_spec_step(pn_model *model, pn_state *state, uint32_t seed, const u
         free(row);
     } else {
         for (int r = 0; r <= nd; r++) {
-            uint32_t tok = pn_sample_next_token(rows + (size_t)r * (size_t)n_vocab, n_vocab, params,
-                                                recent, *n_recent);
+            float *row = rows + (size_t)r * (size_t)n_vocab;
+            int pi[64], pk = 0;   /* the probe's p: the row before the sampler touches it */
+            float pv[64];
+            if (r < nd && pn_mtp_couple_probe_on())
+                pk = q4_row_top(row, n_vocab, 64, pi, pv);
+            uint32_t tok = pn_sample_next_token(row, n_vocab, params, recent, *n_recent);
+            if (pk > 0)   /* before the push: the window the row drew under */
+                pn_mtp_couple_probe_row(couple, r, pi, pv, pk, recent, *n_recent,
+                                        tok == toks[r + 1]);
             if (r < nd && q4_red_accept())
                 tok = toks[r + 1];
             pn_mtp_recent_push(recent, n_recent, repeat_window, tok);
@@ -305,7 +371,7 @@ int sg_mtp_cuda_cycle(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, uint32
     double t0 = sg_mtp_cuda_now_ms();
     int ne = pn_qwen4exp_owns_state(model)
                  ? q4_spec_step(model, state, seed, drafts, nd, emit, params, mtp->recent,
-                                &n_recent, mtp->max_recent, &mtp->step)
+                                &n_recent, mtp->max_recent, &mtp->couple, &mtp->step)
                  : pn_qwen35moe_cuda_spec_step_ex(model, state, seed, drafts, nd, emit, params,
                                                   mtp->recent, &n_recent, mtp->max_recent,
                                                   &mtp->couple, &mtp->step);
@@ -332,6 +398,14 @@ int sg_mtp_cuda_cycle(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, uint32
 
 void sg_mtp_cuda_report(const sg_mtp_cuda *mtp, int generated)
 {
+    if (mtp->model && pn_qwen4exp_mtp_ready(mtp->model)) {   /* the request's prefill + decode */
+        long rows, passes, skipped;
+        double ms;
+        pn_qwen4exp_mtp_hist_stats(mtp->model, &rows, &passes, &skipped, &ms);
+        fprintf(stderr, "[spec] mtp-cuda history: rows %ld in %ld passes, %.1f ms, prompt rows "
+                        "skipped by the window %ld\n", rows - mtp->hist_rows0,
+                passes - mtp->hist_passes0, ms - mtp->hist_ms0, skipped - mtp->hist_skipped0);
+    }
     if (mtp->cycles == 0) {
         if (mtp->plain_steps)
             fprintf(stderr, "[spec] mtp-cuda request: 0 cycles, plain steps %ld at %.1f ms, "
@@ -366,6 +440,8 @@ void sg_mtp_cuda_report(const sg_mtp_cuda *mtp, int generated)
     if (mtp->couple.coupled_drafts)
         fprintf(stderr, "[spec] mtp-cuda coupled drafts %ld, argmax drafts %ld\n",
                 mtp->couple.coupled_drafts, mtp->couple.argmax_drafts);
+    if (pn_mtp_couple_probe_on())   /* the totals since load, after each request */
+        pn_mtp_couple_probe_report();
 }
 
 void sg_mtp_cuda_end(sg_mtp_cuda *mtp)

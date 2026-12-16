@@ -71,6 +71,9 @@ typedef struct {
     long shadow_hist[2][PN_SPEC_DEPTH_MAX + 1];  /* [masked][drafts a verify would accept] */
     long shadow_drafts;
     double shadow_ms;             /* probe draft time (inside the driver's sample window) */
+    const pn_model *model;        /* Qwen4: the head's history totals at begin (the report's delta) */
+    long hist_rows0, hist_passes0, hist_skipped0;
+    double hist_ms0;
 } sg_mtp_cuda;
 
 /**

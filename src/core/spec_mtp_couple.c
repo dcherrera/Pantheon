@@ -186,7 +186,7 @@ static struct {
     int registered;
 } g_probe;
 
-static void probe_report(void)
+void pn_mtp_couple_probe_report(void)
 {
     for (int i = 0; i < PROBE_POS; i++) {
         for (int c = 0; c < 2; c++)
@@ -218,7 +218,7 @@ void pn_mtp_couple_probe_row(const pn_mtp_couple *c, int row, const int *p_ids,
         c->n_pairs[row] < 1 || !c->params)
         return;
     if (!g_probe.registered) {
-        atexit(probe_report);
+        atexit(pn_mtp_couple_probe_report);
         g_probe.registered = 1;
     }
     if (c->params->temperature <= 0.0f) {
