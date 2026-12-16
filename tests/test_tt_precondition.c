@@ -18,6 +18,7 @@
  *      shape is the hand count of the spec's table.
  *   3. RED `precondition_early` (every entry one count short): the check must refuse it.
  */
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -997,6 +998,23 @@ static int replay_dump(const char *path)
     return again_ok ? 0 : 1;
 }
 
+/** Field-wise equality (memcmp would also compare padding). */
+static bool same_item(const pn_tt_pre_item *a, const pn_tt_pre_item *b)
+{
+    return a->kind == b->kind && a->group == b->group && a->queue == b->queue &&
+           a->index == b->index && a->slots == b->slots && a->address == b->address &&
+           a->step == b->step && a->pull_sequence == b->pull_sequence &&
+           a->group_sequence == b->group_sequence;
+}
+
+static bool same_action(const pn_tt_pre_action *a, const pn_tt_pre_action *b)
+{
+    return a->kind == b->kind && a->group == b->group && a->queue == b->queue &&
+           a->producer == b->producer && a->item == b->item && a->index == b->index &&
+           a->index_step == b->index_step && a->count == b->count &&
+           a->count_step == b->count_step;
+}
+
 /** The dump format round-trips a plan, and the replay re-plans it identically. */
 static void test_dump_round_trip(void)
 {
@@ -1005,9 +1023,12 @@ static void test_dump_round_trip(void)
     plan pl = { 0 };
     pn_tt_pre_dump d, back;
     char path[] = "build/test_tt_precondition_dump.txt";
+    char why[160] = "";
     FILE *f;
     bool ok;
 
+    memset(it, 0, sizeof(it));
+    memset(&back, 0, sizeof(back));
     setup_init(&s, 3, 64u);
     it[0] = mk(PN_TT_PRE_RING, 0, 10, 1);
     it[1] = mk(PN_TT_PRE_HEAD, 0, 10, 1);
@@ -1027,20 +1048,45 @@ static void test_dump_round_trip(void)
     d.n_items = 6u;
     d.actions = pl.a;
     d.n_actions = pl.n;
+    /* Each stage names itself on failure, so a red on another machine says which one. */
     f = fopen(path, "w");
-    ok = f && pn_tt_precondition_dump_write(f, &d) == 0;
+    ok = f != NULL;
+    if (!ok)
+        (void)snprintf(why, sizeof(why), "open %s for writing: %s", path, strerror(errno));
+    if (ok && pn_tt_precondition_dump_write(f, &d) != 0) {
+        ok = false;
+        (void)snprintf(why, sizeof(why), "write failed");
+    }
     if (f)
         fclose(f);
     f = ok ? fopen(path, "r") : NULL;
-    ok = f && pn_tt_precondition_dump_read(f, &back) == 0;
+    if (ok && !f) {
+        ok = false;
+        (void)snprintf(why, sizeof(why), "open %s for reading: %s", path, strerror(errno));
+    }
+    if (ok && pn_tt_precondition_dump_read(f, &back) != 0) {
+        ok = false;
+        (void)snprintf(why, sizeof(why), "read failed");
+    }
     if (f)
         fclose(f);
-    ok = ok && back.n_items == 6u && back.n_actions == pl.n &&
-         memcmp(back.items, it, 6u * sizeof(*it)) == 0 &&
-         memcmp(back.actions, pl.a, pl.n * sizeof(*pl.a)) == 0;
-    if (ok)
-        pn_tt_precondition_dump_free(&back);
-    expect("dump: a plan round-trips through PN_TT_ONCARD_DUMP's text", ok, NULL);
+    if (ok && (back.n_items != 6u || back.n_actions != pl.n)) {
+        ok = false;
+        (void)snprintf(why, sizeof(why), "read back %zu items, %zu actions (want 6, %zu)",
+                       back.n_items, back.n_actions, pl.n);
+    }
+    for (size_t i = 0; ok && i < 6u; i++)
+        if (!same_item(&back.items[i], &it[i])) {
+            ok = false;
+            (void)snprintf(why, sizeof(why), "item %zu differs", i);
+        }
+    for (size_t i = 0; ok && i < pl.n; i++)
+        if (!same_action(&back.actions[i], &pl.a[i])) {
+            ok = false;
+            (void)snprintf(why, sizeof(why), "action %zu differs", i);
+        }
+    pn_tt_precondition_dump_free(&back);
+    expect("dump: a plan round-trips through PN_TT_ONCARD_DUMP's text", ok, why[0] ? why : NULL);
     expect("dump: --replay re-plans it identically and passes", ok && replay_dump(path) == 0,
            NULL);
     free(pl.a);

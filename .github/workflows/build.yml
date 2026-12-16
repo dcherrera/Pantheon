@@ -1,0 +1,42 @@
+name: build
+
+# CPU build and the host test suite on every pull request and on main.
+# GitHub-hosted runners only; no GPU, no secrets. PORTABLE=1: the x86-64-v2 target we ship
+# (no AVX), not the runner's own CPU. The same commands run locally:
+#   make PORTABLE=1 USE_BLAS=1 pantheon && make PORTABLE=1 USE_BLAS=1 test
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libopenblas-dev
+
+      - name: Build
+        run: make -j4 PORTABLE=1 USE_BLAS=1 pantheon
+
+      - name: Host tests
+        run: make -j4 PORTABLE=1 USE_BLAS=1 test

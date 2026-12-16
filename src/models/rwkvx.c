@@ -165,7 +165,7 @@ static void fast_matvec_q8_preq(const int8_t *x_q, float x_scale,
     }
 #endif
 
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
     int cols64 = cols & ~63;
     int cols16 = cols & ~15;
 #endif
@@ -184,7 +184,7 @@ static void fast_matvec_q8_preq(const int8_t *x_q, float x_scale,
         if (i + 1 < rows)
             __builtin_prefetch(&q->data[(i + 1) * cols], 0, 1);
 
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)  /* vdotq_s32 needs dotprod */
         int32x4_t acc0 = vdupq_n_s32(0);
         int32x4_t acc1 = vdupq_n_s32(0);
         int32x4_t acc2 = vdupq_n_s32(0);
@@ -219,7 +219,7 @@ static void q8_row_worker(int start, int end, void *arg) {
     float *out = ctx->out;
     int cols = ctx->cols;
     int rows = q->rows;
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)
     int cols64 = cols & ~63;
     int cols16 = cols & ~15;
 #endif
@@ -228,7 +228,7 @@ static void q8_row_worker(int start, int end, void *arg) {
         float w_scale = q->scales[i];
         if (i + 1 < rows)
             __builtin_prefetch(&q->data[(i + 1) * cols], 0, 1);
-#ifdef __ARM_NEON
+#if defined(__ARM_NEON) && defined(__ARM_FEATURE_DOTPROD)  /* vdotq_s32 needs dotprod */
         int32x4_t acc0 = vdupq_n_s32(0);
         int32x4_t acc1 = vdupq_n_s32(0);
         int32x4_t acc2 = vdupq_n_s32(0);
