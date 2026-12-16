@@ -32,7 +32,7 @@ typedef struct pn_qwen4exp_cuda pn_qwen4exp_cuda;
 #define PN_QWEN4EXP_CUDA_MAX_STAGES 8
 #define PN_QWEN4EXP_CUDA_MAX_SHARDS 8
 #define PN_QWEN4EXP_CUDA_CHUNK      256   /* prefill rows per pass when opts.chunk is 0 */
-#define PN_QWEN4EXP_CUDA_MTP_HIST_W 0     /* a prefill's rows the MTP head takes (0 = all;
+#define PN_QWEN4EXP_CUDA_MTP_HIST_W 256   /* a prompt's last rows the MTP head takes (0 = all;
                                              PN_Q4_MTP_HIST_W) */
 
 /** Options of pn_qwen4exp_cuda_new. A device index may repeat (one context per entry). */

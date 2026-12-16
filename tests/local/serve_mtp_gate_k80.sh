@@ -21,8 +21,9 @@
 #                 must match soff's hashes (exact under sampling). stopk = son with PN_Q4_VERIFY_RED=topk
 #                 (top-k verify rows + the plain row's refill), information only.
 #          sold   son on the PR 313 schedule (history row by row, qwen35 priors, no confidence cut, argmax
-#                 drafts: PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0)
-#          sw / onw  son / on with the prefill history window PN_Q4_MTP_HIST_W=$HIST_W
+#                 drafts, every prompt row: PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0
+#                 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0)
+#          sw / onw  son / on with the prefill history window PN_Q4_MTP_HIST_W=$HIST_W (0: every row)
 #          sled   son with the engine's step ledger (PN_QWEN4_STEP_LEDGER): wall, drain and launches per pass
 #                 kind and rows, in gate.txt
 #          sprobe / gprobe  son / on with PN_MTP_PROBE=1 (per-draft acceptance: live, argmax, coupled,
@@ -41,7 +42,7 @@
 #   ARGUS_BENCH=<bench_stream> CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=4,5,6,7,8,9 \
 #     tests/local/serve_mtp_gate_k80.sh <model> <mtp file> <dies> <out dir>
 # Optional: ARMS ("off on nogram red"), PORT (8417), CTX (32768), KV (f16), N_GEN (128), TOOLS (file).
-#           SAMPLING ("0.6,0.95,20": temperature, top_p, top_k), HIST_W (256)
+#           SAMPLING ("0.6,0.95,20": temperature, top_p, top_k), HIST_W (0)
 set -u
 cd "$(dirname "$0")/../.." || exit 1
 model=${1:?model}; mtp=${2:?mtp file}; dies=${3:?dies}; out=${4:?out dir}
@@ -49,7 +50,7 @@ bench=${ARGUS_BENCH:?ARGUS_BENCH=<path to Argus bench_stream>}
 ARMS=${ARMS:-off on nogram red}; PORT=${PORT:-8417}; CTX=${CTX:-32768}; KV=${KV:-f16}; N_GEN=${N_GEN:-128}
 TOOLS=${TOOLS:-}
 SAMPLING=${SAMPLING:-0.6,0.95,20}
-HIST_W=${HIST_W:-256}
+HIST_W=${HIST_W:-0}
 head=(--mtp-file "$mtp")
 [ "$mtp" = - ] && head=(--mtp)
 mkdir -p "$out" || exit 2
@@ -86,7 +87,7 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
         sd1) extra=("${head[@]}"); envs=(QWEN35_MTP_DMAX=1); temp=(--temperature -1) ;;
         stopk) extra=("${head[@]}"); envs=(PN_Q4_VERIFY_RED=topk); temp=(--temperature -1) ;;
         sold) extra=("${head[@]}"); temp=(--temperature -1)
-              envs=(PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0) ;;
+              envs=(PN_Q4_MTP_HIST_ROWS=1 PN_Q4_MTP_PRIORS=0 PN_Q4_MTP_CUT=0 QWEN35_MTP_COUPLE=0 PN_Q4_MTP_HIST_W=0) ;;
         sw) extra=("${head[@]}"); envs=(PN_Q4_MTP_HIST_W="$HIST_W"); temp=(--temperature -1) ;;
         sprobe) extra=("${head[@]}"); envs=(PN_MTP_PROBE=1); temp=(--temperature -1) ;;
         sled) extra=("${head[@]}"); envs=(PN_QWEN4_STEP_LEDGER="$d/ledger.tsv"); temp=(--temperature -1) ;;
