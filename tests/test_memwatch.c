@@ -553,16 +553,16 @@ static void test_admit_model_load_die(void)
      * + ~96 MiB KV on one ~11.2 GiB-free die must ADMIT — the gate must never
      * refuse the configuration that is known to run. */
     uint64_t die_free = 11200ULL << 20;
-    bool fit = pn_admit_model_load_die(8ULL << 30, 96ULL << 20, die_free, &need);
+    bool fit = pn_admit_model_load_die(8ULL << 30, 96ULL << 20, 32768, die_free, &need);
     CHECK(fit, "working split half fits an 11.2GiB-free die");
     CHECK(need > (8ULL << 30), "need includes weights + KV + scratch");
 
     /* A lopsided split (e.g. 38/40 layers -> ~15 GiB on die A) must REFUSE. */
-    fit = pn_admit_model_load_die(15ULL << 30, 91ULL << 20, die_free, &need);
+    fit = pn_admit_model_load_die(15ULL << 30, 91ULL << 20, 32768, die_free, &need);
     CHECK(!fit, "oversized split share refused");
 
     /* A die with stranded VRAM (only 4 GiB free) refuses the normal half. */
-    fit = pn_admit_model_load_die(8ULL << 30, 96ULL << 20, 4ULL << 30, &need);
+    fit = pn_admit_model_load_die(8ULL << 30, 96ULL << 20, 32768, 4ULL << 30, &need);
     CHECK(!fit, "stranded die refuses the normal half");
 }
 

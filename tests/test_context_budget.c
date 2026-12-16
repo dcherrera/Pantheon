@@ -80,12 +80,15 @@ static void test_admit_caps_dense_cpu_model(void)
     CHECK(pn_admit(m, 5000, &fit) == PN_ADMIT_CAPPED && fit == 4096,
           "no memory watcher: 5000 tokens at cap 4096 is capped to 4096");
     CHECK(pn_admit(m, 3000, &fit) == PN_ADMIT_FIT, "no memory watcher: 3000 fits");
+    /* Keep the reserve independent of total RAM on shared test hosts. */
+    setenv("PN_HOST_RESERVE_BYTES", "536870912", 1);
     if (pn_memwatch_start() == 0) {
         fit = 0;
         CHECK(pn_admit(m, 5000, &fit) == PN_ADMIT_CAPPED && fit == 4096,
               "memory watcher on, host holds it: 5000 tokens is still capped to 4096");
         pn_memwatch_stop();
     }
+    unsetenv("PN_HOST_RESERVE_BYTES");
     free(m);
 }
 

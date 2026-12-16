@@ -710,12 +710,14 @@ LOCAL_TESTS_FULL += tests/test_local_loads_by_person tests/test_local_serve_prin
 	tests/test_local_seats
 
 # Build + run tests
+test: tests/test_admission_bounds
 test: tests/test_backend_guard tests/test_build tests/test_gguf tests/test_gguf_layer_bytes tests/test_admission_reserve tests/test_context_budget tests/test_reasoning_budget tests/test_host_admission tests/test_host_admit_serve tests/test_serve_nonstream_disconnect tests/test_die_scratch_ctx tests/test_qwen35_die_projection tests/test_die_layer_split tests/test_tp_head_split_flags tests/test_arena tests/test_qmv tests/test_tiled_fast_decode tests/test_simd tests/test_simd_props tests/test_chat tests/test_tool_calling tests/test_tool_call_defects tests/test_tool_call_truncation tests/test_empty_argument tests/test_frame_capture tests/test_json_value_grammar tests/test_tool_grammar tests/test_tool_grammar_json tests/test_tool_grammar_reasoned tests/test_tool_grammar_json_reasoned tests/test_field_pattern tests/test_tool_grammar_field_patterns tests/test_tool_grammar_json_field_patterns tests/test_tool_grammar_no_repeat_keys tests/test_field_pattern_steer tests/test_tool_grammar_forced_close_call tests/test_grammar_spec_chooser tests/test_grammar_mask_shortlist tests/test_grammar_topn_sampler tests/test_grammar_repeat_penalty tests/test_topn_surgery tests/test_grammar_exact_bound tests/test_grammar_dense_shortlist tests/test_grammar_select_shortlist tests/test_sampler_margin_draw tests/test_sampler_short_row tests/test_response_format_grammar tests/test_sampling_modifiers tests/test_chat_request tests/test_serve_emitter tests/test_tool_call_stream tests/test_repetition_loop_detector tests/test_serve_spec_lookup tests/test_registry tests/test_base64 tests/test_embeddings_request tests/test_gateway_mode tests/test_prefix_cache_sys tests/test_host_heap_churn tests/test_sampler_thread_scratch tests/test_llama_state_snapshot tests/test_prefix_projection tests/test_think_history_as_sent tests/test_think_history_drop_last tests/test_template_parity_qwen tests/test_session_watch tests/test_session_affinity tests/test_bs_load tests/test_bs_finalize_yield tests/test_bs_retire_waits_step tests/test_request_timing_line tests/test_bs_prefill_share tests/test_bs_pd_budget tests/test_decode_watchdog tests/test_think_flip_backlog tests/test_bpe_pretokenize tests/test_pretok_props tests/test_dequant_props tests/test_rwkvx tests/test_qwen35moe tests/test_qwen35_prefill_causality tests/test_qwen35moe_metal_coverage tests/test_qwen35moe_metal_coverage_fake tests/test_die_manager tests/test_model_registry tests/test_model_unload_reclaim tests/test_unload_closes_watch tests/test_embed_row tests/test_embed_model tests/test_tt_column_runs tests/test_qwen35_ckpt_band tests/test_tt_name_list tests/test_tt_core_list tests/test_tt_q38_decode_defaults tests/test_tt_gdn_state_slices tests/test_tt_gdn_ckpt_gate tests/test_tt_gdn_round tests/test_tt_eltwise_split tests/test_tt_norm_schedule tests/test_tt_norm_role tests/test_tt_role_table tests/test_tt_descriptor_census tests/test_tt_timeline tests/test_tt_timeline_e2e tests/test_tt_idle_window tests/test_tt_q38_mixw_fit tests/test_tt_q38_fit_banks tests/test_tt_q38_fit_levers tests/test_tt_weight_view tests/test_tt_gate_tables tests/test_tt_reader_runs tests/test_tt_grid_msplit tests/test_tt_grid_amc tests/test_tt_grid_marks tests/test_tt_grid_idle tests/test_qwen35_ov_plan tests/test_qwen35_prefill_embed tests/test_tt_attn_splitk tests/test_tt_dispatch_shape_key tests/test_tt_attn_fast tests/test_tt_attn_deep tests/test_tt_lend_ledger tests/test_tt_dispatch_hoist tests/test_tt_precondition tests/test_tt_gdn_conv_split tests/test_tt_kv_rows tests/test_tt_matmul_rows tests/test_tt_stage_pipeline tests/test_graph_capture_retry tests/test_attn_ring_retry tests/test_mtp_ring_clear tests/test_serve_shutdown tests/test_spec_depth tests/test_spec_draft_aim tests/test_spec_sampling_rule tests/test_spec_rule_grammar tests/test_spec_mtp_couple tests/test_spec_grammar_draw tests/test_spec_grammar_draw_short tests/test_mtp_tool_defaults tests/test_qwen35_tp_forget tests/test_qwen35_pcie_stage tests/test_qwen35_tp_restore_sync tests/test_load_env_scope tests/test_qwen35_decode_split $(LOCAL_TESTS)
 	./tests/test_backend_guard
 	./tests/test_build
 	./tests/test_gguf
 	./tests/test_gguf_layer_bytes
 	./tests/test_admission_reserve
+	./tests/test_admission_bounds
 	./tests/test_context_budget
 	./tests/test_reasoning_budget
 	./tests/test_host_admission
@@ -1843,9 +1845,15 @@ tests/test_spec_batch: tests/test_spec_batch.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HD
 # MemoryAware Phase 1 unit test (host signals + memwatch publish/read + level
 # derivation + reserve policy). Self-contained: links only the mem module + the
 # host-signal reader + libm, so it builds and runs on the Mac (no model/GPU).
-MEM_SRC = src/core/mem/pn_host_signals.c src/core/mem/pn_memwatch.c \
-	src/core/mem/pn_admission.c src/core/mem/pn_ladder.c \
-	src/serve/signal_handlers.c
+ADMISSION_SRC = src/core/mem/pn_host_signals.c src/core/mem/pn_memwatch.c \
+	src/core/mem/pn_admission.c
+MEM_SRC = $(ADMISSION_SRC) src/core/mem/pn_ladder.c \
+	src/serve/signal_handlers.c src/serve/serve_shutdown.c
+
+tests/test_admission_bounds: tests/test_admission_bounds.c $(ADMISSION_SRC) src/core/mem/pn_host_admission.c $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/test_admission_bounds.c $(ADMISSION_SRC) \
+		src/core/mem/pn_host_admission.c $(CUDA_SRC) -lm $(LDFLAGS) $(LDFLAGS_CUDA)
+
 tests/test_memwatch: tests/test_memwatch.c $(MEM_SRC) $(ALL_HDR)
 	$(CC) $(CFLAGS) -o $@ tests/test_memwatch.c $(MEM_SRC) $(CUDA_SRC) -lm $(LDFLAGS) $(LDFLAGS_CUDA)
 

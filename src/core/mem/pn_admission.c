@@ -24,6 +24,19 @@
 
 #include "pn_memwatch.h"
 
+/* Saturating uint64 arithmetic for the need projections: a wrapped product or
+ * sum reads as a tiny need and admits work that cannot fit, so every sum that
+ * feeds a room check saturates at UINT64_MAX instead. */
+static uint64_t add_sat(uint64_t a, uint64_t b)
+{
+    return a > UINT64_MAX - b ? UINT64_MAX : a + b;
+}
+
+static uint64_t mul_sat(uint64_t a, uint64_t b)
+{
+    return b != 0 && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
 /* Measured activation-peak LUT (MemoryAware.md §11 Q1). Each row is
  * {prompt_tokens, peak_host_activation_bytes} — the transient, NON-KV host
  * memory a full-attention prefill of that length peaks at. The curve is
@@ -111,12 +124,17 @@ uint64_t pn_admit_die_kv_bytes(uint64_t kv_per_token, bool kv_q4, int max_ctx,
     if (max_ctx <= 0)
         return 0;
     uint64_t per_tok = pn_admit_kv_per_token(kv_per_token, kv_q4);
-    uint64_t whole = per_tok * (uint64_t)max_ctx;
-    if (n_layer <= 0 || n_layers_here <= 0)
-        return whole;                 /* layout unknown — charge all of it */
-    if (n_layers_here >= n_layer)
-        return whole;                 /* this die holds them all */
-    return whole * (uint64_t)n_layers_here / (uint64_t)n_layer;
+    if (n_layer <= 0 || n_layers_here <= 0 || n_layers_here >= n_layer)
+        return mul_sat(per_tok, (uint64_t)max_ctx);
+
+    /* Split the layer ratio before multiplying. Saturating the numerator
+     * first would undercharge this die. Products of two int counts fit. */
+    uint64_t slots = (uint64_t)max_ctx * (uint64_t)n_layers_here;
+    uint64_t layers = (uint64_t)n_layer;
+    uint64_t rem = slots % layers;
+    uint64_t fraction = (per_tok / layers) * rem
+                      + (per_tok % layers) * rem / layers;
+    return add_sat(mul_sat(per_tok, slots / layers), fraction);
 }
 
 uint64_t pn_admit_host_cost(int n_prompt, bool kv_q4, uint64_t kv_per_token)
@@ -124,8 +142,8 @@ uint64_t pn_admit_host_cost(int n_prompt, bool kv_q4, uint64_t kv_per_token)
     if (n_prompt <= 0)
         return 0;
     uint64_t per_tok = pn_admit_kv_per_token(kv_per_token, kv_q4);
-    uint64_t kv = per_tok * (uint64_t)n_prompt;
-    return kv + lut_activation_peak(n_prompt);
+    uint64_t kv = mul_sat(per_tok, (uint64_t)n_prompt);
+    return add_sat(kv, lut_activation_peak(n_prompt));
 }
 
 uint64_t pn_admit_die_cost(int n_prompt, bool kv_q4, uint64_t kv_per_token)
@@ -136,8 +154,8 @@ uint64_t pn_admit_die_cost(int n_prompt, bool kv_q4, uint64_t kv_per_token)
      * bounded (tiled), so the VRAM growth is dominated by the KV term. Use the
      * same per-token KV term plus a modest activation-scratch slice. */
     uint64_t per_tok = pn_admit_kv_per_token(kv_per_token, kv_q4);
-    uint64_t kv = per_tok * (uint64_t)n_prompt;
-    return kv + lut_activation_peak(n_prompt) / 4;   /* die scratch is smaller */
+    uint64_t kv = mul_sat(per_tok, (uint64_t)n_prompt);
+    return add_sat(kv, lut_activation_peak(n_prompt) / 4);   /* die scratch is smaller */
 }
 
 const char *pn_admit_verdict_name(pn_admit_verdict v)
@@ -150,20 +168,15 @@ const char *pn_admit_verdict_name(pn_admit_verdict v)
     return "?";
 }
 
-/* Largest prompt length whose host cost fits under `budget`, by walking down
- * from n_prompt in coarse steps then refining. Returns >=1 if any window fits,
- * 0 if even a minimal window won't. */
-static int host_fit_window(int n_prompt, bool kv_q4, uint64_t kv_per_token,
-                           uint64_t budget)
+/* The full prompt failed this budget. Search smaller windows using the
+ * same cost, including activation scratch on the die. */
+static int fit_window(int n_prompt, bool kv_q4, uint64_t kv_per_token,
+                      uint64_t budget, uint64_t (*cost)(int, bool, uint64_t))
 {
-    if (pn_admit_host_cost(n_prompt, kv_q4, kv_per_token) <= budget)
-        return n_prompt;
-
-    /* Binary search the largest fitting length in [1, n_prompt). */
-    int lo = 1, hi = n_prompt, best = 0;
+    int lo = 1, hi = n_prompt - 1, best = 0;
     while (lo <= hi) {
         int mid = lo + (hi - lo) / 2;
-        if (pn_admit_host_cost(mid, kv_q4, kv_per_token) <= budget) {
+        if (cost(mid, kv_q4, kv_per_token) <= budget) {
             best = mid;
             lo = mid + 1;
         } else {
@@ -253,14 +266,9 @@ void pn_admit_request(int n_prompt, bool kv_q4, uint64_t kv_per_token,
 
     /* --- Doesn't fit at N. Can a smaller window fit host + die? --- */
     int host_win = host_fits ? n_prompt
-                             : host_fit_window(n_prompt, kv_q4, kv_per_token,
-                                               host_budget);
-    int die_win = n_prompt;
-    if (have_die && !die_fits) {
-        /* Die cost is ~linear in the KV term; solve for the fitting length. */
-        uint64_t per_tok = pn_admit_kv_per_token(kv_per_token, kv_q4);
-        die_win = per_tok ? (int)(die_free / per_tok) : 0;
-    }
+        : fit_window(n_prompt, kv_q4, kv_per_token, host_budget, pn_admit_host_cost);
+    int die_win = die_fits ? n_prompt
+        : fit_window(n_prompt, kv_q4, kv_per_token, die_free, pn_admit_die_cost);
     int fit = host_win < die_win ? host_win : die_win;
     if (max_window > 0 && fit > max_window)
         fit = max_window;
@@ -280,14 +288,14 @@ bool pn_admit_model_load(uint64_t weights_bytes, int max_ctx, bool kv_q4,
                          uint64_t *need_out)
 {
     uint64_t per_tok = pn_admit_kv_per_token(kv_per_token, kv_q4);
-    uint64_t kv = (max_ctx > 0) ? per_tok * (uint64_t)max_ctx : 0;
+    uint64_t kv = (max_ctx > 0) ? mul_sat(per_tok, (uint64_t)max_ctx) : 0;
 
     /* Activation reserve: the transient peak at the max context we might serve,
      * so a later long prefill on this die still has room. */
     uint64_t activation_reserve = lut_activation_peak(max_ctx > 0 ? max_ctx : 0);
 
     uint64_t die_reserve = pn_die_reserve_bytes();
-    uint64_t need = weights_bytes + kv + activation_reserve;
+    uint64_t need = add_sat(add_sat(weights_bytes, kv), activation_reserve);
     if (need_out)
         *need_out = need;
 
@@ -309,29 +317,14 @@ uint64_t pn_admit_die_scratch_bytes(int max_ctx)
     return scratch;
 }
 
-/* The projection both GPU load gates share: this die's weight slice + this
- * die's KV at the capped window + the per-die GPU scratch. Deliberately NO host
- * activation LUT — that models the CPU forward, and charging it to an
- * accelerator load is what refused the deployed config at --ctx-cap 131072. Says nothing about
- * the per-die reserve: that is the caller's question, and mixing the two up is
- * what charged it twice. */
-static uint64_t gpu_die_load_need(uint64_t weights_bytes, uint64_t kv_bytes,
-                                  int max_ctx)
-{
-    return weights_bytes + kv_bytes + pn_admit_die_scratch_bytes(max_ctx);
-}
-
 bool pn_admit_model_load_die(uint64_t weights_bytes, uint64_t kv_bytes,
                              int max_ctx, uint64_t die_free_bytes,
                              uint64_t *need_out)
 {
-    uint64_t need = gpu_die_load_need(weights_bytes, kv_bytes, max_ctx);
-    if (need_out)
-        *need_out = need;
-
     uint64_t die_reserve = pn_die_reserve_bytes();
     uint64_t usable = die_free_bytes > die_reserve ? die_free_bytes - die_reserve : 0;
-    return need <= usable;
+    return pn_admit_model_load_die_budgeted(weights_bytes, kv_bytes, max_ctx,
+                                             usable, need_out);
 }
 
 bool pn_admit_model_load_die_budgeted(uint64_t weights_bytes, uint64_t kv_bytes,
@@ -339,11 +332,14 @@ bool pn_admit_model_load_die_budgeted(uint64_t weights_bytes, uint64_t kv_bytes,
                                       uint64_t die_budget_free_bytes,
                                       uint64_t *need_out)
 {
-    uint64_t need = gpu_die_load_need(weights_bytes, kv_bytes, max_ctx);
+    /* GPU loads pay per-die scratch, not the host activation LUT. The
+     * caller's budget already excludes the reserve. */
+    uint64_t scratch = pn_admit_die_scratch_bytes(max_ctx);
+    uint64_t model = add_sat(weights_bytes, kv_bytes);
     if (need_out)
-        *need_out = need;
-    /* No reserve subtraction: the caller's figure is already net of it. */
-    return need <= die_budget_free_bytes;
+        *need_out = add_sat(model, scratch);
+    /* Even a UINT64_MAX budget cannot cover an overflowing sum. */
+    return scratch <= die_budget_free_bytes && model <= die_budget_free_bytes - scratch;
 }
 
 uint64_t pn_load_spike_bytes(void)

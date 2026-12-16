@@ -150,7 +150,7 @@ static void format_refusal(char *reason, size_t reason_len, const char *what,
                            uint64_t need, uint64_t eff_avail, uint64_t reserve,
                            const char *hint)
 {
-    char s_need[32], s_avail[32], s_reserve[32];
+    char s_need[24], s_avail[24], s_reserve[24];
     pn_host_admit_format_bytes(need, s_need, sizeof(s_need));
     pn_host_admit_format_bytes(eff_avail, s_avail, sizeof(s_avail));
     pn_host_admit_format_bytes(reserve, s_reserve, sizeof(s_reserve));
@@ -268,11 +268,15 @@ long pn_host_admit_fit_units(uint64_t fixed_bytes, uint64_t per_unit_bytes,
     if (want_units <= 0)
         return 0;
     uint64_t room = pn_host_admit_headroom();
-    if (fixed_bytes + (uint64_t)want_units * per_unit_bytes <= room)
-        return want_units;
-    if (fixed_bytes > room || per_unit_bytes == 0)
+    if (fixed_bytes > room)
         return 0;
+    if (per_unit_bytes == 0 || room == UINT64_MAX)
+        return want_units;   /* no unit cost or admission disabled/unavailable */
+
+    /* Bound the count directly so neither the product nor the sum can wrap. */
     uint64_t n = (room - fixed_bytes) / per_unit_bytes;
+    if (n >= (uint64_t)want_units)
+        return want_units;
     if (n < (uint64_t)(min_units > 0 ? min_units : 1))
         return 0;
     return (long)n;
