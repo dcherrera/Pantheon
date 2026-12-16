@@ -2119,6 +2119,18 @@ static void sg_mtp_feed_chunk(pn_model *model, pn_state *state, const uint32_t *
 #endif
 }
 
+/* Qwen4 with its MTP head: the prompt's prefill [from, to) ends at state->pos + (to - from), so
+ * the head's window counts back from there and the sub-ranges before it skip the head. */
+static void sg_mtp_prefill_end(pn_model *model, pn_state *state, int from, int to)
+{
+#ifdef USE_CUDA
+    if (sg_mtp_cuda_available(model) && pn_qwen4exp_owns_state(model))
+        pn_qwen4exp_mtp_prefill_end(model, state, state->pos + (to - from));
+#else
+    (void)model; (void)state; (void)from; (void)to;
+#endif
+}
+
 /* PN_QWEN4_PREFILL_SUB=<tokens> (default 1024; 0 = the ordinary chunk): Qwen4 overlaps its
  * pipeline stages across the passes of ONE prefill call (qwen4exp_forward_cuda.c), and a
  * 128-token chunk is one pass, so its trunk dies would each sit idle half the time. Its chunk
@@ -2154,6 +2166,7 @@ static tm_tensor *sg_prefill_range(pn_model *model, pn_state *state,
         return logits;
     int chunk = sg_prefill_chunk_for(model);
     if (chunk <= 0) chunk = to - from;
+    sg_mtp_prefill_end(model, state, from, to);
 #ifdef USE_TT
     /* The Tenstorrent qwen35 batched prefill starts at position 0 or at a restored checkpoint
      * and declines any other continuation: a prompt goes in ONE range, or every chunk after the
@@ -2390,6 +2403,7 @@ static tm_tensor *sg_prefill_range_sched(pn_model *model,
         return logits;
     int chunk = sg_prefill_chunk_for(model);
     if (chunk <= 0) chunk = to - from;
+    sg_mtp_prefill_end(model, state, from, to);
     int pipeline = sg_prefill_pipeline_ready(model);
     sg_prefill_duty duty;
     sg_prefill_duty_begin(&duty, pipeline);

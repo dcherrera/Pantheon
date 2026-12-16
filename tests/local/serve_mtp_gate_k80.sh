@@ -16,7 +16,8 @@
 #          red    on, PN_MTP_RED=1: drafts kept unchecked (its hashes MUST differ from off)
 #          soff / son / sd1  off / on / d1 at the real sampling defaults: the client sends no temperature,
 #                 the serve has SAMPLING as the model's defaults (Qwen4's catalog profile); their speeds
-#                 are the real-use numbers. Each also sends 3 seeded requests (reproducible): son / sd1
+#                 are the real-use numbers. Each also sends 3 seeded requests (reproducible; with TOOLS
+#                 2 more, seeded tool turns under the tool grammar): son / sd1
 #                 must match soff's hashes (exact under sampling). stopk = son with PN_Q4_VERIFY_RED=topk
 #                 (top-k verify rows + the plain row's refill), information only.
 #          sold   son on the PR 313 schedule (history row by row, qwen35 priors, no confidence cut, argmax
@@ -161,6 +162,17 @@ run_arm() {  # run_arm <arm>: one serve, every phase; hashes into $out/<arm>/has
                 sed -n 's/^\[serve\] token hash slot=[0-9]* sid=[^ ]* n=\([0-9]*\) fnv1a=\([0-9a-f]*\)$/\1 \2/p' |
                 head -1 | sed "s/^/seed$sd /" >> "$d/seeded.txt"
         done
+        for sd in 17 19; do   # seeded tool turns: the tool grammar on, under sampling
+            [ -n "$TOOLS" ] || break
+            from=$(($(wc -l < "$d/serve.log") + 1))
+            curl -s -o "$d/seeded_$sd.json" -H 'Content-Type: application/json' \
+                "http://127.0.0.1:$PORT/v1/chat/completions" -d "{\"model\":\"q4\",\"max_tokens\":$N_GEN,\"seed\":$sd,\"session_id\":\"s4\",\
+\"tools\":$(cat "$TOOLS"),\"messages\":[{\"role\":\"user\",\"content\":\"$(cat "$out/tool.txt")\"}]}"
+            hashes_since "$from" 1
+            tail -n +"$from" "$d/serve.log" |
+                sed -n 's/^\[serve\] token hash slot=[0-9]* sid=[^ ]* n=\([0-9]*\) fnv1a=\([0-9a-f]*\)$/\1 \2/p' |
+                head -1 | sed "s/^/toolseed$sd /" >> "$d/seeded.txt"
+        done
     fi
     kill -TERM "$pid" 2>/dev/null
     for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
@@ -198,7 +210,8 @@ for arm in $ARMS; do
         s="$out/$arm/seeded.txt"
         if [ "$arm" = soff ]; then   # sampling must be live, or son / sd1 matching it proves nothing
             sref=$s
-            [ "$(wc -l < "$s")" = 3 ] || { note "soff: FAIL $(wc -l < "$s") seeded hashes (want 3)"; fail=1; }
+            want_s=3; [ -z "$TOOLS" ] || want_s=5   # + the seeded tool turns
+            [ "$(wc -l < "$s")" = "$want_s" ] || { note "soff: FAIL $(wc -l < "$s") seeded hashes (want $want_s)"; fail=1; }
             [ "$(awk '{ print $3 }' "$s" | sort -u | wc -l)" -ge 2 ] ||
                 { note "soff: FAIL seeds 7 / 11 / 13 gave one hash (the draws are not sampled)"; fail=1; }
             if cmp -s <(grep '^solo ' "$ref") <(grep '^solo ' "$h"); then

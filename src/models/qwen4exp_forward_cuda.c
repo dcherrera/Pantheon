@@ -942,6 +942,7 @@ int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
     }
     q->mtp_n = 0;
     q->mtp_off = 0;
+    q->mtp_end = 0;
     q->mtp_q = 0;
     if (q->mtp_h)
         memset(q->mtp_h, 0, (size_t)hp->hc_count * (size_t)hp->n_embd * sizeof(float));
@@ -1065,14 +1066,19 @@ int pn_qwen4exp_cuda_prefill(pn_qwen4exp_cuda *g, const uint32_t *tokens, int n,
             return -1;
         }
     const size_t hcd = (size_t)hp->hc_count * (size_t)hp->n_embd;
-    /* MTP: the rows from `from` on join the head (a window skips the rest: no read-back, no drain) */
+    /* MTP: the rows from `from` on join the head (a window skips the rest: no read-back, no drain).
+     * A pass ends where they start, so a window of at most g->rows is the call's last pass, which
+     * drains anyway (the passes' sizes do not change a bit of the trunk's output). */
     const int from = pn_q4c_mtp_window(g, n) - g->sq->n;
-    for (int off = 0; off < n; off += g->rows) {
-        const int c = n - off < g->rows ? n - off : g->rows;
+    for (int off = 0; off < n;) {
+        int c = n - off < g->rows ? n - off : g->rows;
+        if (off < from && off + c > from)
+            c = from - off;
         const int hist = from - off < 0 ? 0 : from - off > c ? c : from - off;
         if (pass(g, tokens + off, c, off + c == n ? logits : NULL,
                  h ? h + (size_t)off * hcd : NULL, off + c == n, hist) != 0)
             return -1;
+        off += c;
     }
     return 0;
 }

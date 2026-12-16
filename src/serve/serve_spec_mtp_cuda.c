@@ -88,8 +88,6 @@ int sg_mtp_cuda_begin(sg_mtp_cuda *mtp, const pn_model *model, int max_recent)
         return -1;
     mtp->max_recent = max_recent;
     mtp->model = model;
-    pn_qwen4exp_mtp_hist_stats(model, &mtp->hist_rows0, &mtp->hist_passes0, &mtp->hist_skipped0,
-                               &mtp->hist_ms0);
     const int dmax = mtp_cuda_dmax();
     pn_spec_depth_init(&mtp->depth, pn_qwen4exp_owns_state(model) && dmax > Q4_DMAX ? Q4_DMAX : dmax);
     if (pn_qwen35moe_dense_ffn(model))
@@ -398,13 +396,17 @@ int sg_mtp_cuda_cycle(sg_mtp_cuda *mtp, pn_model *model, pn_state *state, uint32
 
 void sg_mtp_cuda_report(const sg_mtp_cuda *mtp, int generated)
 {
-    if (mtp->model && pn_qwen4exp_mtp_ready(mtp->model)) {   /* the request's prefill + decode */
+    if (mtp->model && pn_qwen4exp_mtp_ready(mtp->model)) {
+        /* since the last report: one seat's prefill + decode (the begin comes after the prefill) */
+        static long rows0, passes0, skipped0;
+        static double ms0;
         long rows, passes, skipped;
         double ms;
         pn_qwen4exp_mtp_hist_stats(mtp->model, &rows, &passes, &skipped, &ms);
         fprintf(stderr, "[spec] mtp-cuda history: rows %ld in %ld passes, %.1f ms, prompt rows "
-                        "skipped by the window %ld\n", rows - mtp->hist_rows0,
-                passes - mtp->hist_passes0, ms - mtp->hist_ms0, skipped - mtp->hist_skipped0);
+                        "skipped by the window %ld (since the last report)\n", rows - rows0,
+                passes - passes0, ms - ms0, skipped - skipped0);
+        rows0 = rows, passes0 = passes, skipped0 = skipped, ms0 = ms;
     }
     if (mtp->cycles == 0) {
         if (mtp->plain_steps)

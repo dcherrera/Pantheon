@@ -99,12 +99,29 @@ typedef struct {
     uint64_t digest[N_CONV][N_AFTER + 1];     /* after k decode tokens */
 } conv_ref;
 
+/* g_split > 0: prefill_conv hands the engine sub-ranges of this many tokens after telling it where
+ * the prompt ends (the serve's PN_QWEN4_PREFILL_SUB calls); PN_Q4_MTP_TEST_RED=noend skips the
+ * telling, so a window counts back from each call's end and the drafts must leave the CPU block's. */
+static int g_split;
+
 static int prefill_conv(pn_qwen4exp_cuda *g, int seq, int c, float *h) {
     uint32_t ids[MAX_PROMPT];
-    for (int t = 0; t < PROMPT_LEN[c]; t++)
+    const int L = PROMPT_LEN[c];
+    for (int t = 0; t < L; t++)
         ids[t] = token_of(c, t);
-    return pn_qwen4exp_cuda_select(g, seq) || pn_qwen4exp_cuda_reset(g) ||
-           pn_qwen4exp_cuda_prefill(g, ids, PROMPT_LEN[c], NULL, h) ? -1 : 0;
+    if (pn_qwen4exp_cuda_select(g, seq) || pn_qwen4exp_cuda_reset(g))
+        return -1;
+    if (g_split <= 0)
+        return pn_qwen4exp_cuda_prefill(g, ids, L, NULL, h) ? -1 : 0;
+    const char *red = getenv("PN_Q4_MTP_TEST_RED");
+    if (!(red && strcmp(red, "noend") == 0))
+        pn_qwen4exp_cuda_mtp_prefill_end(g, seq, L);
+    for (int at = 0; at < L; at += g_split) {
+        const int n = L - at < g_split ? L - at : g_split;
+        if (pn_qwen4exp_cuda_prefill(g, ids + at, n, NULL, h ? h + (size_t)at * HCD : NULL) != 0)
+            return -1;
+    }
+    return 0;
 }
 
 static int reference(pn_qwen4exp_cuda *g, conv_ref *ref) {
@@ -426,9 +443,11 @@ static void run_layout(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
 
 /* The prefill window: a handle whose head takes only a prompt's last WIN tokens drafts as the CPU
  * block fed those (WIN 16: prompts 23 and 41 take the window; 16 rows run as one prefill-kernel
- * history pass, 5 and 9 take every row, 9 of them as a prefill-kernel pass too). */
+ * history pass, 5 and 9 take every row, 9 of them as a prefill-kernel pass too). split > 0: each
+ * prompt comes in calls of split tokens with its end told first (prefill_conv), the window still
+ * counted back from the prompt's end. */
 #define WIN 16
-static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int n_engram) {
+static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int n_engram, int split) {
     const pn_qwen4exp_cuda_opts o = layout(n_stage, n_rank, n_engram, PN_QWEN4EXP_KV_FP32);
     char w[16];
     snprintf(w, sizeof(w), "%d", WIN);
@@ -440,14 +459,17 @@ static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
         return;
     int same = 0, ties = 0, miss = 0;
     long skipped = 0;
+    g_split = split;
     if (pn_qwen4exp_cuda_seqs(g, 1) == 0)
         for (int c = 0; c < N_CONV; c++)
             drafts_vs_cpu(g, m, c, WIN, &same, &ties, &miss);
     else
         miss++;
+    g_split = 0;
     pn_qwen4exp_cuda_mtp_hist_stats(g, NULL, NULL, &skipped, NULL);
-    printf("  layout %dx%d+%d, window %d: drafts vs CPU MTP %d equal, %d near ties, %d differ; "
-           "prompt rows skipped %ld\n", n_stage, n_rank, n_engram, WIN, same, ties, miss, skipped);
+    printf("  layout %dx%d+%d, window %d, calls of %d: drafts vs CPU MTP %d equal, %d near ties, "
+           "%d differ; prompt rows skipped %ld\n", n_stage, n_rank, n_engram, WIN, split, same, ties,
+           miss, skipped);
     ASSERT_INT_EQ(miss, 0);
     ASSERT_TRUE(same > 0);
     ASSERT_INT_EQ(skipped, (PROMPT_LEN[1] - WIN) + (PROMPT_LEN[2] - WIN));
@@ -481,8 +503,10 @@ static void test_layouts(void) {
             run_layout(m, 1, 1, 0, kv);
             run_layout(m, 2, 2, 2, kv);
         }
-        run_window(m, 1, 1, 0);
-        run_window(m, 2, 2, 2);
+        run_window(m, 1, 1, 0, 0);
+        run_window(m, 2, 2, 2, 0);
+        run_window(m, 1, 1, 0, 7);   /* 23: calls 7 7 7 2, the window from 7; 41: from 25 */
+        run_window(m, 2, 2, 2, 7);
         test_refuse_shadowed(m);
     } else {
         ASSERT_TRUE(0);

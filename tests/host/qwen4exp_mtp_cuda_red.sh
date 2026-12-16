@@ -16,6 +16,7 @@
 #   accept   (PN_Q4_MTP_TEST_RED) the greedy loop keeps every draft without the compare
 #   hist     (PN_Q4_MTP_RED) a chunked head-history pass feeds its rows the h one row late
 #   win      (PN_Q4_MTP_TEST_RED) the CPU block takes every prompt row though the handle windows
+#   noend    (PN_Q4_MTP_TEST_RED) a prompt in several calls without its end told: each call windows
 #
 # usage: [ONLY="arm ..."] tests/host/qwen4exp_mtp_cuda_red.sh <foundry dir>
 set -u
@@ -47,5 +48,6 @@ arm topk PN_Q4_VERIFY_RED=topk FAIL
 arm accept PN_Q4_MTP_TEST_RED=accept FAIL
 arm hist PN_Q4_MTP_RED=hist FAIL
 arm win PN_Q4_MTP_TEST_RED=win FAIL
+arm noend PN_Q4_MTP_TEST_RED=noend FAIL
 if [ "$fails" -eq 0 ]; then echo "RED PASS"; else echo "RED FAIL ($fails)"; fi
 exit $((fails > 0))

@@ -646,6 +646,17 @@ int pn_qwen4exp_mtp_draft_pick(pn_model *model, pn_state *state, uint32_t seed, 
 #endif
 }
 
+void pn_qwen4exp_mtp_prefill_end(pn_model *model, pn_state *state, int end) {
+#ifdef USE_CUDA
+    pn_qwen4exp_engine *e;
+    const int i = pn_qwen4exp_mtp_ready(model) ? owned(model, state, "MTP prefill end", &e) : -1;
+    if (i >= 0)
+        pn_qwen4exp_cuda_mtp_prefill_end(e->cuda, i, end);
+#else
+    (void)model, (void)state, (void)end;
+#endif
+}
+
 void pn_qwen4exp_mtp_hist_stats(const pn_model *model, long *rows, long *passes, long *skipped,
                                 double *ms) {
 #ifdef USE_CUDA

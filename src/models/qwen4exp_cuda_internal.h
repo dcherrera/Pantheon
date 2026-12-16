@@ -129,8 +129,10 @@ typedef struct {
     /* MTP (g->mtp): the head's filled KV slots and the trunk residual of position n - 1 (the
      * next catch-up row's h; zeros at the head's first slot), host [hc * n_embd]. The head's slot
      * of sequence position t is t - mtp_off: a long prefill starts the head's history at its last
-     * window (pn_q4c_mtp_window), as if the sequence began there. */
-    int mtp_n, mtp_off;
+     * window (pn_q4c_mtp_window), as if the sequence began there. mtp_end: the position the
+     * prompt being prefilled ends at (pn_qwen4exp_cuda_mtp_prefill_end; 0 = this call's end), so the
+     * window counts back from the prompt's end across sub-range calls. */
+    int mtp_n, mtp_off, mtp_end;
     float *mtp_h;
     /* rows pushed but not yet run (qwen4exp_cuda_mtp.c): tokens and their h inputs [hc * n_embd] */
     int mtp_q;

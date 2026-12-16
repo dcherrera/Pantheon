@@ -365,16 +365,29 @@ void pn_qwen4exp_cuda_set_mtp_hist(pn_qwen4exp_cuda *g, int window, int slot_row
     g->mtp_slot_hist = slot_rows ? 1 : 0;
 }
 
+void pn_qwen4exp_cuda_mtp_prefill_end(pn_qwen4exp_cuda *g, int seq, int end) {
+    if (g && seq >= 0 && seq < g->n_seq)
+        g->seq[seq].mtp_end = end;
+}
+
 int pn_q4c_mtp_window(pn_q4c *g, int n) {
     pn_q4c_seq *q = g->sq;
     if (!g->mtp)
         return q->n + n;
-    if (g->mtp_win <= 0 || n <= g->mtp_win)
+    const int end = q->mtp_end > q->n + n ? q->mtp_end : q->n + n;
+    const int fed = q->mtp_off + q->mtp_n + q->mtp_q;
+    if (q->mtp_end <= q->n + n)
+        q->mtp_end = 0;
+    int from = g->mtp_win > 0 ? end - g->mtp_win : 0;
+    if (from <= fed && fed == q->n)   /* the head keeps up: every row of the call joins */
         return q->n;
+    if (from < q->n)                  /* a head left behind (an aborted prefill) starts over here */
+        from = q->n;
+    if (from >= q->n + n)             /* the window starts in a later call */
+        return q->n + n;
     /* the head starts over at the window, as if the sequence began there: its slots from 0, the h
      * before its first row zero, the indexer's open block empty (its KV and pooled keys are read
      * only below the slot, all of which the window writes) */
-    const int from = q->n + n - g->mtp_win;
     const size_t rb = raw_bytes(g);
     char zero[4096];
     memset(zero, 0, sizeof(zero));
@@ -385,7 +398,7 @@ int pn_q4c_mtp_window(pn_q4c *g, int n) {
                 fc_buffer_from_cpu_n(v, zero, rb - at < sizeof(zero) ? rb - at : sizeof(zero));
             fc_buffer_free_view(v);
         }
-    g->mtp_hist_skipped += from - (q->mtp_off + q->mtp_n + q->mtp_q);
+    g->mtp_hist_skipped += from - fed;
     q->mtp_q = 0;
     q->mtp_n = 0;
     q->mtp_off = from;

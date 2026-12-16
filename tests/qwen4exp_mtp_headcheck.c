@@ -15,8 +15,11 @@
  *            spec_mtp_couple.h)
  *   rs       sum min(p, q) (rejection sampling's bound)
  * One head per run: run it once per MTP file and compare the "DRAFT" lines for agreement.
- * Usage: qwen4exp_mtp_headcheck <trunk.gguf> <engram.gguf> <mtp.gguf> <dump> [T,top_p,top_k]
- * Out: "DRAFT <prompt> <q> <draft>" per scored row, then "HEAD rows=.. greedy=.. argmax=.. coupled=.. rs=..".
+ * window w > 0: the head takes only each prompt's last w rows (from slot 0 with a zero h), as the
+ * K80 head's prefill window (PN_Q4_MTP_HIST_W) feeds it.
+ * Usage: qwen4exp_mtp_headcheck <trunk.gguf> <engram.gguf> <mtp.gguf> <dump> [T,top_p,top_k [window]]
+ * Out: "DRAFT <prompt> <q> <draft>" per scored row, "PROMPT .." per prompt, then
+ * "HEAD rows=.. greedy=.. argmax=.. coupled=.. rs=..".
  */
 #include <math.h>
 #include <stdint.h>
@@ -57,7 +60,7 @@ static int rd(FILE *f, void *p, size_t n) { return fread(p, 1, n, f) == n ? 0 : 
 
 int main(int argc, char **argv) {
     if (argc < 5) {
-        fprintf(stderr, "usage: %s trunk engram mtp dump [T,top_p,top_k]\n", argv[0]);
+        fprintf(stderr, "usage: %s trunk engram mtp dump [T,top_p,top_k [window]]\n", argv[0]);
         return 2;
     }
     pn_sampling_params sp;
@@ -70,6 +73,7 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bad sampling %s\n", argv[5]);
         return 2;
     }
+    const int win = argc > 6 ? atoi(argv[6]) : 0;
     pn_gguf_file *gg = pn_gguf_open_any(argv[1]), *gm = pn_gguf_open_any(argv[3]);
     pn_qwen4exp_model *m = gg ? pn_qwen4exp_load(gg, argv[2]) : NULL;
     if (!m || !gm || pn_qwen4exp_bind_mtp_file(m, gm) != 0) {
@@ -111,9 +115,12 @@ int main(int argc, char **argv) {
             fprintf(stderr, "prompt %d: truncated dump or no MTP state\n", prompt);
             return 1;
         }
-        for (int q = 0; q < N; q++) {
+        const int from = win > 0 && P > win ? P - win : 0;
+        const long rows0 = rows;
+        const double greedy0 = greedy, argmax0 = argmax, coupled0 = coupled;
+        for (int q = from; q < N; q++) {
             const int scored = q >= P - 1;
-            if (pn_qwen4exp_mtp_step(mt, tok[q], q ? h + (size_t)(q - 1) * hcd : zero,
+            if (pn_qwen4exp_mtp_step(mt, tok[q], q > from ? h + (size_t)(q - 1) * hcd : zero,
                                      scored ? lg : NULL, NULL) != 0) {
                 fprintf(stderr, "prompt %d: MTP step %d failed\n", prompt, q);
                 return 1;
@@ -148,6 +155,10 @@ int main(int argc, char **argv) {
             coupled += pn_mtp_couple_overlap(pi, pp, Sp, qa, qp, Sq);
             printf("DRAFT %d %d %u\n", prompt, q, qi[0]);
         }
+        if (rows > rows0)
+            printf("PROMPT %d P=%d from=%d rows=%ld greedy=%.4f argmax=%.4f coupled=%.4f\n", prompt, P,
+                   from, rows - rows0, (greedy - greedy0) / (rows - rows0),
+                   (argmax - argmax0) / (rows - rows0), (coupled - coupled0) / (rows - rows0));
         pn_qwen4exp_mtp_free(mt);
         free(tok);
         free(h);
@@ -159,9 +170,9 @@ int main(int argc, char **argv) {
         fprintf(stderr, "no rows scored\n");
         return 1;
     }
-    printf("HEAD %s rows=%ld greedy=%.4f argmax=%.4f coupled=%.4f rs=%.4f (T %.2f top_p %.2f top_k %d)\n",
-           argv[3], rows, greedy / rows, argmax / rows, coupled / rows, rs / rows, sp.temperature,
-           sp.top_p, sp.top_k);
+    printf("HEAD %s rows=%ld greedy=%.4f argmax=%.4f coupled=%.4f rs=%.4f (T %.2f top_p %.2f top_k %d, "
+           "window %d)\n", argv[3], rows, greedy / rows, argmax / rows, coupled / rows, rs / rows,
+           sp.temperature, sp.top_p, sp.top_k, win);
     free(lg);
     free(zero);
     pn_qwen4exp_free(m);

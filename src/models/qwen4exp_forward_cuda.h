@@ -358,6 +358,10 @@ int pn_qwen4exp_cuda_mtp_draft_ex(pn_qwen4exp_cuda *g, int seq, uint32_t seed, i
  *  feeds the head only its last window) and slot_rows (1: history chunks row by row, the PR 313
  *  schedule). The env PN_Q4_MTP_HIST_W / PN_Q4_MTP_HIST_ROWS set them at open. */
 void pn_qwen4exp_cuda_set_mtp_hist(pn_qwen4exp_cuda *g, int window, int slot_rows);
+/** The prompt sequence seq is about to prefill ends at position end (it may come in several
+ *  prefill calls): the head's window counts back from end, so the calls before it skip the head
+ *  (no read-back, no drain). Cleared once a prefill reaches end, and by a reset. */
+void pn_qwen4exp_cuda_mtp_prefill_end(pn_qwen4exp_cuda *g, int seq, int end);
 
 /** The head's history totals since the handle opened: rows run, passes, prompt rows a window
  *  skipped, host ms (wall, sync included). Any pointer may be NULL. */
