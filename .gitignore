@@ -121,6 +121,7 @@ tests/test_qwen4exp_finite
 tests/test_qwen4exp_sigmoid
 tests/test_qwen4exp_sigmoid_old
 tests/qwen4exp_mtp_gate
+tests/qwen4exp_mtp_headcheck
 tests/qwen4exp_g1
 tests/qwen4_ple_rows
 tests/qwen4_ple_hash_ref

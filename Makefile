@@ -2114,6 +2114,10 @@ tests/qwen4exp_mtp_k80: tests/qwen4exp_mtp_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_
 	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_mtp_k80.c $(PN_SRC) $(FOUNDRY_SRC) \
 		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
 
+tests/qwen4exp_mtp_headcheck: tests/qwen4exp_mtp_headcheck.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
+	$(CC) $(CFLAGS) -o $@ tests/qwen4exp_mtp_headcheck.c $(PN_SRC) $(FOUNDRY_SRC) \
+		-lm $(LDFLAGS) $(LDFLAGS_BLAS) $(LDFLAGS_METAL) $(LDFLAGS_CUDA)
+
 # Qwen4 batched decode on the K80, real model: each slot's ids vs that conversation alone, and
 # aggregate / per-slot decode tok/s at N slots. A bank job (tests/host/qwen4exp_slots_k80.sh).
 tests/qwen4exp_slots_k80: tests/qwen4exp_slots_k80.c $(PN_SRC) $(FOUNDRY_SRC) $(ALL_HDR)
