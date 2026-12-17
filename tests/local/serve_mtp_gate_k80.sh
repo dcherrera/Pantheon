@@ -1,7 +1,3 @@
-    local t p k
-    IFS=, read -r t p k <<< "$SAMPLING"
-    [ "$(cat "$d/sampling.txt")" = "\"sampling_defaults\":{\"temperature\":$t,\"top_p\":$p,\"top_k\":$k}" ] ||
-        { note "$arm: FAIL serve sampling defaults $(cat "$d/sampling.txt") are not $SAMPLING"; return 1; }
 #!/bin/bash
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # Copyright (C) 2026 David (Corey) Herrera
