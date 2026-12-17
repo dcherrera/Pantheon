@@ -29,6 +29,18 @@
 
 typedef struct pn_qwen4exp_cuda pn_q4c;
 
+/* The GDN input projections of n rows of m (qkv, z, beta, alpha): independent ops (one input,
+ * four outputs), a megakernel group. 0 or -1. */
+int pn_q4c_gdn_proj(pn_q4c *g, fc_cuda_ctx *c, const pn_q4c_gdn *d, pn_q4c_scratch *s, int n) {
+    pn_q4c_mk_group_begin(g, c, 1);
+    const int rc = pn_q4c_matvec_n(c, &d->qkv, s->m, s->qkv, n) ||
+                   pn_q4c_matvec_n(c, &d->z, s->m, s->z, n) ||
+                   pn_q4c_matvec_n(c, &d->beta, s->m, s->beta, n) ||
+                   pn_q4c_matvec_n(c, &d->alpha, s->m, s->alpha, n);
+    pn_q4c_mk_group_end(g, c);
+    return rc ? -1 : 0;
+}
+
 /* Gated DeltaNet on m -> core_l over the rank's k- and v-heads; n tokens scan the
  * conv and recurrent state in order. */
 int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
@@ -40,20 +52,21 @@ int pn_q4c_gdn_core(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     const int S = hp->ssm_state, nk = g->loc.nk, nv = g->loc.nv;
     if (g->row_seq)
         return pn_q4c_gdn_core_rows(g, dv, p, il, n);
-    if (pn_q4c_matvec_n(c, &d->qkv, s->m, s->qkv, n) || pn_q4c_matvec_n(c, &d->z, s->m, s->z, n) ||
-        pn_q4c_matvec_n(c, &d->beta, s->m, s->beta, n) ||
-        pn_q4c_matvec_n(c, &d->alpha, s->m, s->alpha, n))
+    if (pn_q4c_gdn_proj(g, c, d, s, n) != 0)
         return -1;
-    fc_sigmoid_ctx(c, s->beta, n * nv);
     if (n == 1) {
+        pn_q4c_mk_group_begin(g, c, 2);   /* beta, alpha and qkv each feed one of these */
+        fc_sigmoid_ctx(c, s->beta, n * nv);
         fc_ssm_decay_gate_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv);
         fc_ssm_conv1d_silu_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc.conv,
                                hp->ssm_conv);
+        pn_q4c_mk_group_end(g, c);
         fc_ssm_qknorm_gqa_ctx(c, s->conv_out, s->qg, s->kg, s->vg, nk, nv / nk, S, S * nk, S * nv,
                               hp->rms_eps);
         fc_ssm_recurrence_ctx(c, st->ssm_state, s->qg, s->kg, s->vg, s->gdec, s->beta, s->ys, nv,
                               S, 1.0f / sqrtf((float)S));
     } else {
+        fc_sigmoid_ctx(c, s->beta, n * nv);
         fc_ssm_decay_gate_nx_ctx(c, s->alpha, d->dt, d->a, s->gdec, nv, n);
         fc_ssm_conv1d_silu_seq_ctx(c, s->qkv, d->conv1d, st->conv_state, s->conv_out, g->loc.conv,
                                    hp->ssm_conv, n, NULL);
@@ -362,8 +375,10 @@ int pn_q4c_moe_up(pn_q4c *g, pn_q4c_die *dv, int p, int il, int n) {
     }
     fc_buffer *sh = n == 1 ? s->hidl_row[k] : at(s->hidl, (size_t)n * k * ffl);
     fc_buffer *sg = s->sh_gate, *su = s->sh_up;
+    pn_q4c_mk_group_begin(g, c, 1);   /* the shared expert's gate and up: one input, two outputs */
     const int rc = !sh || pn_q4c_matvec_n(c, &d->gate_shexp, s->m, sg, n) ||
                    pn_q4c_matvec_n(c, &d->up_shexp, s->m, su, n) ? -1 : 0;
+    pn_q4c_mk_group_end(g, c);
     if (rc == 0)
         fc_moe_silu_mul_ctx(c, sg, su, sh, n * g->loc.sff);
     if (n > 1)

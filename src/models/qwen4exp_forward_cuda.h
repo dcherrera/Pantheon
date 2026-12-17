@@ -213,6 +213,37 @@ void pn_qwen4exp_cuda_graph_stats(const pn_qwen4exp_cuda *g, unsigned long long 
 /** The largest one capture's device bytes on one die (free memory before minus after). */
 size_t pn_qwen4exp_cuda_graph_cost(const pn_qwen4exp_cuda *g);
 
+/**
+ * Decode megakernel segments on or off (off by default; PN_QWEN4_MEGAK=1 starts them on). A
+ * segment recorded once runs as one persistent kernel per die, the same kernel bodies in the same
+ * order, so the logits are the same bits as direct and graphs. With graphs also on, a segment
+ * that does not record runs as a graph. A switch drops every graph and table.
+ *
+ * @return  1 when megakernels now run, 0 when they do not apply (as graphs; or the dies cannot
+ *          load the megakernel)
+ *
+ * Thread-safe: no. Reentrant: no. Signal-safe: no
+ */
+int pn_qwen4exp_cuda_set_megak(pn_qwen4exp_cuda *g, int on);
+typedef struct {
+    unsigned long long records, replays, fails, aborts;   /* fails: segments not recordable */
+    int tables;                    /* recorded segments held */
+    size_t bytes;                  /* their device bytes, every die */
+    int ops, barriers, launches, runs;   /* over the held tables: ops, barriers, kernels replayed
+                                          * as launches, megakernel launches per replay of all */
+} pn_qwen4exp_megak_stats;
+void pn_qwen4exp_cuda_megak_stats(const pn_qwen4exp_cuda *g, pn_qwen4exp_megak_stats *out);
+/** Megakernel launch knobs (measured arms; a change drops every table). red_timeout: tests
+ * only, every barrier waits for one block more than the grid, so the first replay aborts. */
+typedef struct {
+    int grid;        /* physical blocks per die; 0 = every resident block */
+    int barrier;     /* 0 counter, 1 per-block flags */
+    int groups;      /* 0 a barrier after every op; 1 the default independent groups; 2 wider */
+    int red_timeout;
+} pn_qwen4exp_megak_knobs;
+void pn_qwen4exp_cuda_megak_set_knobs(pn_qwen4exp_cuda *g, const pn_qwen4exp_megak_knobs *k);
+void pn_qwen4exp_cuda_megak_get_knobs(const pn_qwen4exp_cuda *g, pn_qwen4exp_megak_knobs *k);
+
 /** Sequences the handle holds. */
 int pn_qwen4exp_cuda_n_seq(const pn_qwen4exp_cuda *g);
 

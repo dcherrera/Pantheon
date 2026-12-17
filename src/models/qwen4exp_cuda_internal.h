@@ -20,6 +20,7 @@
 #include "cuda/fc_cuda.h"
 #include "qwen4exp.h"
 #include "qwen4exp_snapshot.h"
+#include "qwen4exp_forward_cuda.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -266,6 +267,7 @@ struct pn_qwen4exp_cuda {
     float *mtp_hbuf;                          /* a trunk pass's residuals read back for the head */
     float *v_h;                               /* [VROWS][hc * n_embd]: the verify rows' residuals (MTP) */
     struct pn_q4c_graphs *graphs;           /* decode graphs (qwen4exp_cuda_graph.c) */
+    struct pn_q4c_megak *megak;             /* megakernel segments (qwen4exp_cuda_megak.c) */
 };
 
 /** The stage that runs trunk layer il. */
@@ -470,6 +472,39 @@ int pn_q4c_gr_break(struct pn_qwen4exp_cuda *g, int s);
 void pn_q4c_gr_abort(struct pn_qwen4exp_cuda *g);
 void pn_q4c_gr_stats(const struct pn_qwen4exp_cuda *g, unsigned long long *captures,
                      unsigned long long *replays, unsigned long long *fails);
+
+/** Every held megakernel table's counts into out (tables, bytes, ops, barriers, launches, runs). */
+void pn_q4c_gr_mk_tables(const struct pn_qwen4exp_cuda *g, pn_qwen4exp_megak_stats *out);
+
+/* Megakernel segments (qwen4exp_cuda_megak.c, PN_QWEN4_MEGAK=1): the graph code's segments
+ * recorded and replayed as one persistent kernel per die. */
+struct pn_q4c_megak;
+struct fc_megak_tab;
+/** eligible: as graphs (device positions, no taps or dumps, grouped experts, device links). */
+int pn_q4c_mk_init(struct pn_qwen4exp_cuda *g, int eligible);
+void pn_q4c_mk_free(struct pn_qwen4exp_cuda *g);
+int pn_q4c_mk_on(const struct pn_qwen4exp_cuda *g);
+/** Record stage s's ranks (nothing runs until the table replays). 0 or -1. */
+int pn_q4c_mk_begin(struct pn_qwen4exp_cuda *g, int s);
+/** The recorded table, or NULL (not recordable: re-issue the segment direct). */
+struct fc_megak_tab *pn_q4c_mk_end(struct pn_qwen4exp_cuda *g);
+int pn_q4c_mk_launch(struct pn_qwen4exp_cuda *g, struct fc_megak_tab *t);
+/** Before a pass succeeds: -1 when a finished replay on any die aborted (logged; megakernels
+ * off for the handle from then on), else 0. No sync. */
+int pn_q4c_mk_check(struct pn_qwen4exp_cuda *g);
+/** Ops issued on c between these are independent (no op reads what another writes): no barrier
+ * between them in a recording. level 1: the default groups; 2: the wider ones (an arm). */
+void pn_q4c_mk_group_begin(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, int level);
+void pn_q4c_mk_group_end(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c);
+
+/** Drain every die, then zero every die's exchange counters (a pass stopped part way: the ranks
+ * of a pair may have stopped at different counts). Every sequence stays valid but the stopped
+ * pass's rows. 0 or -1. */
+int pn_q4c_xchg_zero(struct pn_qwen4exp_cuda *g);
+
+/** The GDN input projections of n rows (qkv, z, beta, alpha) as one independent group. */
+int pn_q4c_gdn_proj(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, const pn_q4c_gdn *d,
+                    pn_q4c_scratch *s, int n);
 
 /** Free every device weight. NULL-safe pieces. */
 void pn_q4c_weights_free(struct pn_qwen4exp_cuda *g);

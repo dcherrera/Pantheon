@@ -972,6 +972,16 @@ static int zero_buffer(fc_buffer *b) {
 
 int pn_qwen4exp_cuda_pos(const pn_qwen4exp_cuda *g) { return g->sq->n; }
 
+int pn_q4c_xchg_zero(pn_q4c *g) {
+    int rc = 0;
+    pn_q4c_sync_all(g);
+    for (int s = 0; s < pn_q4c_stages(g); s++)
+        for (int p = 0; p < g->n_rank; p++)
+            rc |= zero_buffer(g->die[s][p].sc.sync);
+    pn_q4c_sync_all(g);
+    return rc ? -1 : 0;
+}
+
 int pn_qwen4exp_cuda_reset(pn_qwen4exp_cuda *g) {
     if (pn_q4c_pipe_refuse(g, "reset"))
         return -1;
@@ -1074,6 +1084,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
         fc_buffer_to_cpu_n(g->die[last][p].sc.logits, logits + (size_t)p * (size_t)g->loc.vocab,
                            (size_t)g->loc.vocab * sizeof(float));
     pn_q4c_slog_lap(g, PN_Q4L_READ);
+    if (pn_q4c_mk_check(g) != 0)   /* every die drained: a megakernel abort fails the pass */
+        goto fail;
     pn_q4c_slog_end(g);
     pn_q4c_gr_pass_end(g);
     g->sq->n += n;

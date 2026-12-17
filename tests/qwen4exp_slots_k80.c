@@ -42,14 +42,26 @@
  * hash=.." (FNV of each reference row's TOPK_HASH largest (id, value), ties by lower id): equal
  * for a full-row run and a top-k run (k >= TOPK_HASH) iff the top-k rows carry the full rows'
  * candidates bit for bit.
+ *   megak decode megakernel segments (qwen4exp_cuda_megak.c) against direct and graphs, graph's
+ *         sequences and schedule: arms direct, graph (capture, replay), megakernel (record, replay),
+ *         the cheaper-boundary arms (groups off / wider, per-block flags, grids 26 / 39) and both
+ *         on. Every row of every arm must hash as direct's; each replay arm must replay and record /
+ *         refuse nothing. Then the timeout red: the first replay aborts, that pass fails, the
+ *         handle turns megakernels off and the next arm is exact. "MEGAK phase=.. arm=.. tok/s=..",
+ *         "MEGAK arm=.. diff=..", "MEGAK <arm> tables=.. ops=.. launches=.. runs=..",
+ *         "MEGAK_RULE PASS|FAIL". env QWEN4EXP_MK_BASIC=1: direct and megakernel record / replay
+ *         only, no red (the mutation reds).
+ *   pmegak pgraph's schedule with megakernel arms (pipe direct / graph / megakernel; batched
+ *         direct / graph / megakernel): "PMEGAK N=.. arm=.. agg_tok/s=..", "PMEGAK_RULE".
  * Every mode prints the per-sequence bytes on the fullest trunk die and each die's used MiB.
  * Argus Assay lines: gate_bits_rows / gate_rows / gate_flips / gate_ties / gate_lp_max (results);
  * agg_tps / slot_tps / step_ms at step=N; solo_tps; fit_seqs, seq_mib, die<i>_mib (results);
  * pipe: slots_tps / pipe_tps at step=N, pipe_diff (result).
  * Usage: qwen4exp_slots_k80 <model.gguf> <engram.gguf> <prompt_ids>
- *        <mode gate|tput|fit|pipe|graph|pgraph> <cap>
+ *        <mode gate|tput|fit|pipe|graph|pgraph|megak|pmegak> <cap>
  *        <lens a,b,..> <n_gen> <slots a,b,..> <chunk> <dies a,b,c,d,e,f>
- *   gate, graph: lens = the conversations' prompt lengths; tput, pipe, pgraph: lens[0] = L_TP;
+ *   gate, graph, megak: lens = the conversations' prompt lengths; tput, pipe, pgraph, pmegak:
+ *   lens[0] = L_TP;
  *   fit: lens unused.
  */
 #include <float.h>
@@ -681,6 +693,268 @@ static int run_pgraph(run_ctx *r, int L, const int *slots, int n_slots) {
     return pass ? 0 : -1;
 }
 
+/* ---- megak / pmegak modes: megakernel segments against direct and graphs ---- */
+
+/* An arm's segment modes and megakernel knobs. rec: the arm records (after it, a replay arm with
+ * the same settings must replay only). */
+typedef struct {
+    const char *name;
+    int graphs, megak, rec;
+    pn_qwen4exp_megak_knobs k;
+} mk_arm;
+
+#define MK_K(groups, grid, barrier) { grid, barrier, groups, 0 }
+static const mk_arm mk_arms[] = {
+    { "direct", 0, 0, 0, MK_K(1, 0, 0) },
+    { "graph_capture", 1, 0, 1, MK_K(1, 0, 0) },
+    { "graph", 1, 0, 0, MK_K(1, 0, 0) },
+    { "megak_record", 0, 1, 1, MK_K(1, 0, 0) },
+    { "megak", 0, 1, 0, MK_K(1, 0, 0) },
+    /* cheaper boundaries (measured arms): groups off / wider, per-block flags, fewer blocks */
+    { "mk_groups0_record", 0, 1, 1, MK_K(0, 0, 0) },
+    { "mk_groups0", 0, 1, 0, MK_K(0, 0, 0) },
+    { "mk_groups2_record", 0, 1, 1, MK_K(2, 0, 0) },
+    { "mk_groups2", 0, 1, 0, MK_K(2, 0, 0) },
+    { "mk_flags_record", 0, 1, 1, MK_K(1, 0, 1) },
+    { "mk_flags", 0, 1, 0, MK_K(1, 0, 1) },
+    { "mk_grid26_record", 0, 1, 1, MK_K(1, 26, 0) },
+    { "mk_grid26", 0, 1, 0, MK_K(1, 26, 0) },
+    { "mk_grid39_record", 0, 1, 1, MK_K(1, 39, 0) },
+    { "mk_grid39", 0, 1, 0, MK_K(1, 39, 0) },
+    /* both on: megakernel first, a segment that does not record as a graph */
+    { "mk_graph_record", 1, 1, 1, MK_K(1, 0, 0) },
+    { "mk_graph", 1, 1, 0, MK_K(1, 0, 0) },
+};
+#define MK_ARMS ((int)(sizeof(mk_arms) / sizeof(mk_arms[0])))
+
+/* Set arm a's modes; a recording arm starts from no tables (a knob change drops them). 0 or -1. */
+static int mk_set(run_ctx *r, const mk_arm *a) {
+    pn_qwen4exp_megak_knobs k;
+    pn_qwen4exp_cuda_megak_get_knobs(r->g, &k);
+    if (a->rec || memcmp(&k, &a->k, sizeof(k)) != 0)
+        pn_qwen4exp_cuda_megak_set_knobs(r->g, &a->k);
+    if (a->rec && pn_qwen4exp_cuda_set_graphs(r->g, a->graphs) != a->graphs)
+        return -1;
+    return a->rec && pn_qwen4exp_cuda_set_megak(r->g, a->megak) != a->megak ? -1 : 0;
+}
+
+/* Replay-arm rule: it replayed and recorded / refused nothing (st0, st1: stats around it). */
+static int mk_replay_ok(const mk_arm *a, const pn_qwen4exp_megak_stats *st0,
+                        const pn_qwen4exp_megak_stats *st1, unsigned long long gcap,
+                        unsigned long long grep_) {
+    if (a->rec)
+        return 1;
+    if (a->megak)
+        return st1->replays > st0->replays && st1->records == st0->records &&
+               st1->fails == st0->fails;
+    return !a->graphs || (gcap == 0 && grep_ > 0);
+}
+
+static void mk_tables(run_ctx *r, const char *tag) {
+    pn_qwen4exp_megak_stats st;
+    pn_qwen4exp_cuda_megak_stats(r->g, &st);
+    printf("MEGAK %s tables=%d kib=%.1f ops=%d barriers=%d launches=%d runs=%d records=%llu "
+           "replays=%llu fails=%llu aborts=%llu\n", tag, st.tables, st.bytes / 1024.0, st.ops,
+           st.barriers, st.launches, st.runs, st.records, st.replays, st.fails, st.aborts);
+}
+
+/* The timeout red on the real model: every barrier waits for one block more than the grid, so
+ * the first replay aborts: that pass must fail and the handle must turn megakernels off by itself
+ * (the next arm records and replays nothing). The aborted pass's rows are broken, so the
+ * sequences are prefilled again (lens) and checkpointed; that arm must hash as direct's.
+ * 1 = as required. */
+static int mk_abort_red(run_ctx *r, pn_qwen4exp_snap **cp, int most, const int *lens,
+                        uint32_t *ids, const uint64_t *h_ref, int n_ref, uint64_t *h, double *ms,
+                        float *rows) {
+    pn_qwen4exp_megak_knobs k = { 0, 0, 1, 1 };
+    pn_qwen4exp_megak_stats st0, st1, st2;
+    pn_qwen4exp_cuda_megak_stats(r->g, &st0);
+    pn_qwen4exp_cuda_set_graphs(r->g, 0);
+    pn_qwen4exp_cuda_megak_set_knobs(r->g, &k);
+    const int on = pn_qwen4exp_cuda_set_megak(r->g, 1) == 1;
+    const double t0 = now();
+    const int failed = g_arm(r, cp, most, h, ms, rows) < 0;
+    const double secs = now() - t0;
+    pn_qwen4exp_cuda_megak_stats(r->g, &st1);
+    k.red_timeout = 0;
+    pn_qwen4exp_cuda_megak_set_knobs(r->g, &k);   /* megakernels stay as the abort left them */
+    int ok = 1;
+    for (int c = 0; ok && c < most; c++)
+        ok = pn_qwen4exp_cuda_select(r->g, c) == 0 && pn_qwen4exp_cuda_reset(r->g) == 0 &&
+             prefill_seq(r, c, c, lens[c], ids, rows) == 0 &&
+             pn_qwen4exp_cuda_checkpoint(r->g, &cp[c]) == 0;
+    const int n = ok ? g_arm(r, cp, most, h, ms, rows) : -1;
+    pn_qwen4exp_cuda_megak_stats(r->g, &st2);
+    int d = 0;
+    for (int i = 0; n == n_ref && i < n; i++)
+        d += h[i] != h_ref[i];
+    const int off = st2.records == st1.records && st2.replays == st1.replays;
+    const int pass = on && failed && st1.aborts == st0.aborts + 1 && off && n == n_ref && d == 0;
+    printf("MEGAK red=timeout pass_failed=%d aborts=%llu after_s=%.1f megak_off_after=%d "
+           "next_arm_rows=%d diff=%d %s\n", failed, st1.aborts - st0.aborts, secs, off, n, d,
+           pass ? "FAILS as required" : "WRONG");
+    return pass;
+}
+
+/* lens as graph mode. Arms (mk_arms) from the same checkpoints; every row of every arm must hash
+ * as the direct arm's; each replay arm must replay and record / refuse nothing; then the timeout
+ * red. "MEGAK phase=.. arm=.. ms=.. tok/s=..", "MEGAK_RULE PASS|FAIL". */
+static int run_megak(run_ctx *r, const int *lens, int most) {
+    const size_t V = (size_t)r->V, n_h = (size_t)G_PHASES * (size_t)most * (size_t)r->n_gen;
+    uint32_t *ids = malloc((size_t)65536 * sizeof(uint32_t));
+    float *rows = malloc((size_t)most * V * sizeof(float));
+    uint64_t *h[MK_ARMS + 1];
+    double ms[MK_ARMS + 1][G_PHASES] = { { 0 } };
+    pn_qwen4exp_snap *cp[16] = { 0 };
+    int ok = ids && rows && most >= 1 && most <= 16 && pn_qwen4exp_cuda_seqs(r->g, most) == 0;
+    for (int a = 0; a <= MK_ARMS; a++)
+        ok &= (h[a] = calloc(n_h, 8)) != NULL;
+    for (int c = 0; ok && c < most; c++)
+        ok = lens[c] <= 65536 && prefill_seq(r, c, c, lens[c], ids, rows) == 0 &&
+             pn_qwen4exp_cuda_checkpoint(r->g, &cp[c]) == 0;
+    /* QWEN4EXP_MK_BASIC=1 (the red script): direct and megakernel record / replay only */
+    const int basic = getenv("QWEN4EXP_MK_BASIC") != NULL;
+    int n_rows[MK_ARMS] = { 0 }, diff = 0, replay_bad = 0;
+    for (int a = 0; ok && a < MK_ARMS; a++) {
+        if (basic && a != 0 && a != 3 && a != 4)
+            continue;
+        pn_qwen4exp_megak_stats st0, st1;
+        unsigned long long c0, r0, f0, c1, r1, f1;
+        ok = mk_set(r, &mk_arms[a]) == 0;
+        pn_qwen4exp_cuda_megak_stats(r->g, &st0);
+        pn_qwen4exp_cuda_graph_stats(r->g, &c0, &r0, &f0);
+        ok = ok && (n_rows[a] = g_arm(r, cp, most, h[a], ms[a], rows)) > 0 &&
+             n_rows[a] == n_rows[0];
+        pn_qwen4exp_cuda_megak_stats(r->g, &st1);
+        pn_qwen4exp_cuda_graph_stats(r->g, &c1, &r1, &f1);
+        int d = 0;
+        for (int i = 0; ok && i < n_rows[0]; i++)
+            d += h[a][i] != h[0][i];
+        const int rep_ok = mk_replay_ok(&mk_arms[a], &st0, &st1, c1 - c0, r1 - r0);
+        diff += d;
+        replay_bad += !rep_ok;
+        if (!mk_arms[a].rec && mk_arms[a].megak)
+            mk_tables(r, mk_arms[a].name);
+        printf("MEGAK arm=%s diff=%d replay_ok=%d records=%llu replays=%llu fails=%llu "
+               "graph_captures=%llu graph_replays=%llu\n", mk_arms[a].name, d, rep_ok,
+               st1.records - st0.records, st1.replays - st0.replays, st1.fails - st0.fails,
+               c1 - c0, r1 - r0);
+    }
+    if (ok) {
+        static const char *const name[G_PHASES] = { "step_s0", "slots_all", "slots_2", "slots_1",
+                                                    "step_s2" };
+        for (int p = 0; p < G_PHASES; p++) {
+            int seqs[16], solo;
+            const int n = g_phase(p, most, seqs, &solo);
+            for (int a = 0; a < MK_ARMS; a++) {
+                if (mk_arms[a].rec || !n_rows[a])
+                    continue;
+                printf("MEGAK phase=%s rows=%d arm=%s ms=%.2f tok/s=%.2f vs_direct=%.3f "
+                       "vs_graph=%.3f\n", name[p], n, mk_arms[a].name, ms[a][p], 1e3 * n / ms[a][p],
+                       ms[0][p] / ms[a][p], n_rows[2] ? ms[2][p] / ms[a][p] : 0.0);
+                printf("@assay metric step=%d arm_%s_tps=%.3f\n", p, mk_arms[a].name,
+                       1e3 * n / ms[a][p]);
+            }
+        }
+    }
+    const int red = ok && (basic || mk_abort_red(r, cp, most, lens, ids, h[0], n_rows[0],
+                                                 h[MK_ARMS], ms[MK_ARMS], rows));
+    printf("@assay result megak_diff=%d megak_replay_bad=%d megak_red_timeout=%d\n", diff,
+           replay_bad, red);
+    const int pass = ok && diff == 0 && replay_bad == 0 && red;
+    printf("MEGAK_RULE %s (diff=%d replay_bad=%d red_timeout=%d)\n", pass ? "PASS" : "FAIL", diff,
+           replay_bad, red);
+    for (int c = 0; c < 16; c++)
+        pn_qwen4exp_snap_free(cp[c]);
+    for (int a = 0; a <= MK_ARMS; a++)
+        free(h[a]);
+    free(ids);
+    free(rows);
+    return pass ? 0 : -1;
+}
+
+/* pmegak: pgraph's schedule with megakernel arms. For each N in slots: N sequences prefilled and
+ * checkpointed; arms pipe direct / graph replay / megakernel record / megakernel replay, then the
+ * batched step direct / megakernel record / replay. Every row must hash as the first arm's. */
+#define PM_ARMS 9
+static int pmegak_one(run_ctx *r, int N, int L, uint32_t *ids, float *rows, uint64_t *h[PM_ARMS],
+                      int *diff, int *replay_bad) {
+    static const struct { const char *name; int pipe, graphs, megak, rec; } arm[PM_ARMS] = {
+        { "pipe_direct", 1, 0, 0, 1 }, { "pipe_graph_capture", 1, 1, 0, 1 },
+        { "pipe_graph", 1, 1, 0, 0 },  { "pipe_megak_record", 1, 0, 1, 1 },
+        { "pipe_megak", 1, 0, 1, 0 },  { "slots_direct", 0, 0, 0, 1 },
+        { "slots_graph", 0, 1, 0, 1 }, { "slots_megak_record", 0, 0, 1, 1 },
+        { "slots_megak", 0, 0, 1, 0 },
+    };
+    const int K = r->n_gen;
+    pn_qwen4exp_snap *cp[16] = { 0 };
+    double t[PM_ARMS] = { 0 };
+    int ok = pn_qwen4exp_cuda_seqs(r->g, N) == 0;
+    for (int c = 0; ok && c < N; c++)
+        ok = prefill_seq(r, c, c, L - 5 * c, ids, rows) == 0 &&
+             pn_qwen4exp_cuda_checkpoint(r->g, &cp[c]) == 0;
+    for (int a = 0; ok && a < PM_ARMS; a++) {
+        pn_qwen4exp_megak_stats st0, st1;
+        if (arm[a].rec)
+            ok = pn_qwen4exp_cuda_set_graphs(r->g, arm[a].graphs) == arm[a].graphs &&
+                 pn_qwen4exp_cuda_set_megak(r->g, arm[a].megak) == arm[a].megak;
+        pn_qwen4exp_cuda_megak_stats(r->g, &st0);
+        for (int c = 0; ok && c < N; c++)
+            ok = pn_qwen4exp_cuda_select(r->g, c) == 0 &&
+                 pn_qwen4exp_cuda_restore(r->g, cp[c]) == 0;
+        if (ok)
+            t[a] = arm[a].pipe ? pipe_run(r, 0, N, rows, h[a], NULL) : slots_run(r, 0, N, rows, h[a]);
+        ok = ok && t[a] > 0;
+        pn_qwen4exp_cuda_megak_stats(r->g, &st1);
+        int d = 0;
+        for (int i = 0; ok && i < N * K; i++)
+            d += h[a][i] != h[0][i];
+        const int rep_ok = arm[a].rec || !arm[a].megak ||
+                           (st1.replays > st0.replays && st1.records == st0.records &&
+                            st1.fails == st0.fails);
+        *diff += d;
+        *replay_bad += !rep_ok;
+        if (ok)
+            printf("PMEGAK N=%d arm=%s agg_tok/s=%.2f ms/token=%.2f diff=%d replay_ok=%d "
+                   "records=%llu replays=%llu fails=%llu\n", N, arm[a].name, N * K / t[a],
+                   1e3 * t[a] / K, d, rep_ok, st1.records - st0.records, st1.replays - st0.replays,
+                   st1.fails - st0.fails);
+        if (ok && !arm[a].rec && arm[a].megak)
+            mk_tables(r, arm[a].name);
+    }
+    if (ok)
+        printf("@assay metric step=%d pipe_direct_tps=%.3f pipe_graph_tps=%.3f pipe_megak_tps=%.3f "
+               "slots_direct_tps=%.3f slots_megak_tps=%.3f\n", N, N * K / t[0], N * K / t[2],
+               N * K / t[4], N * K / t[5], N * K / t[8]);
+    for (int c = 0; c < 16; c++)
+        pn_qwen4exp_snap_free(cp[c]);
+    return ok ? 0 : -1;
+}
+
+static int run_pmegak(run_ctx *r, int L, const int *slots, int n_slots) {
+    int most = 0, diff = 0, replay_bad = 0, ok = 1;
+    for (int i = 0; i < n_slots; i++) {
+        most = slots[i] > most ? slots[i] : most;
+        ok &= slots[i] >= 2 && slots[i] <= 8;
+    }
+    uint32_t *ids = malloc((size_t)L * sizeof(uint32_t));
+    float *rows = malloc((size_t)most * (size_t)r->V * sizeof(float));
+    uint64_t *h[PM_ARMS];
+    for (int a = 0; a < PM_ARMS; a++)
+        ok &= (h[a] = calloc((size_t)most * (size_t)r->n_gen, 8)) != NULL;
+    ok = ok && ids && rows;
+    for (int i = 0; ok && i < n_slots; i++)
+        ok = pmegak_one(r, slots[i], L, ids, rows, h, &diff, &replay_bad) == 0;
+    printf("@assay result pmegak_diff=%d pmegak_replay_bad=%d\n", diff, replay_bad);
+    const int pass = ok && diff == 0 && replay_bad == 0;
+    printf("PMEGAK_RULE %s (diff=%d replay_bad=%d)\n", pass ? "PASS" : "FAIL", diff, replay_bad);
+    for (int a = 0; a < PM_ARMS; a++)
+        free(h[a]);
+    free(ids);
+    free(rows);
+    return pass ? 0 : -1;
+}
+
 static void print_dies(const int *dies, int assay);
 
 /* The used MiB of every die at one sequence, then the sequences grown until one does not fit:
@@ -786,6 +1060,10 @@ int main(int argc, char **argv) {
         rc = run_graph(&r, lens, nl);
     else if (strcmp(mode, "pgraph") == 0)
         rc = run_pgraph(&r, lens[0], slots, ns);
+    else if (strcmp(mode, "megak") == 0)
+        rc = run_megak(&r, lens, nl);
+    else if (strcmp(mode, "pmegak") == 0)
+        rc = run_pmegak(&r, lens[0], slots, ns);
     print_dies(dies, 1);
     printf("RESULT %s\n", rc == 0 ? "PASS" : "FAIL");
     pn_qwen4exp_cuda_free(r.g);
