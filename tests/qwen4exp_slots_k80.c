@@ -705,7 +705,7 @@ typedef struct {
 
 #define MK_K(groups, grid, barrier) { grid, barrier, groups, 0, 0 }
 static const mk_arm mk_arms[] = {
-    { "direct", 0, 0, 0, MK_K(1, 0, 0) },
+    { "direct", 0, 0, 1, MK_K(1, 0, 0) },   /* rec: sets both modes off */
     { "graph_capture", 1, 0, 1, MK_K(1, 0, 0) },
     { "graph", 1, 0, 0, MK_K(1, 0, 0) },
     { "megak_record", 0, 1, 1, MK_K(1, 0, 0) },
