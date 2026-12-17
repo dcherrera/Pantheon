@@ -501,9 +501,12 @@ static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
 }
 
 /* The head's backlog under the pipelined step (the serve's two-seat decode): sequences 0 and 1 take
- * turns in flight for N_PIPE tokens each with no draft, so each one's held rows pass
- * PN_Q4C_MTP_BACKLOG and catch up inside a pipelined call while the other's group is in flight; then
- * each drafts once (depth 1) vs the CPU block fed the same tokens. */
+ * turns through the pipe for N_PIPE tokens each with no draft, so each one's held rows pass
+ * PN_Q4C_MTP_BACKLOG and catch up inside the pipelined call that finishes its group (row_seq still
+ * set); then each drafts once (depth 1) vs the CPU block fed the same tokens. Each group is drained
+ * (a call of 0 rows) before the next goes in: this layout puts six dies' contexts on two devices,
+ * and a K80 cannot preempt one context's waiting exchange for another's, so two groups' exchanges
+ * in flight at once can deadlock here (they cannot on a die per context, as served). */
 #define N_PIPE 140
 #define CAP_PIPE (MAX_PROMPT + N_PIPE + 8)
 static void run_pipe_backlog(const pn_qwen4exp_model *m) {
@@ -522,12 +525,13 @@ static void run_pipe_backlog(const pn_qwen4exp_model *m) {
             ids[s][t] = token_of(conv[s], t);
         failed |= prefill_conv(g, s, conv[s], NULL) != 0;
     }
-    /* call k puts sequence k % 2 in flight; the other one finishes */
+    /* round k puts sequence k % 2 in flight, then finishes it */
     int done[2], n_done = 0;
-    for (int k = 0; !failed && k < 2 * N_PIPE + 1; k++) {
+    for (int k = 0; !failed && k < 2 * N_PIPE; k++) {
         const int s = k % 2, at = PROMPT_LEN[conv[s]] + k / 2;
-        failed |= pn_qwen4exp_cuda_step_pipe(g, &s, &ids[s][at], k < 2 * N_PIPE ? 1 : 0, done, &n_done,
-                                             NULL) != 0;
+        failed |= pn_qwen4exp_cuda_step_pipe(g, &s, &ids[s][at], 1, done, &n_done, NULL) != 0 ||
+                  pn_qwen4exp_cuda_step_pipe(g, NULL, NULL, 0, done, &n_done, NULL) != 0 ||
+                  n_done != 1 || done[0] != s;
     }
     failed |= pn_qwen4exp_cuda_pipe_busy(g);
     for (int s = 0; !failed && s < 2; s++) {
