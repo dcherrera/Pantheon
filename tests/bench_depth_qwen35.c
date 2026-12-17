@@ -56,7 +56,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <dlfcn.h>
+#ifdef USE_CUDA
+#include "cuda/fc_cuda.h"
+#endif
 
 #ifndef USE_CUDA
 int main(void) { fprintf(stderr, "built without USE_CUDA\n"); return 1; }
@@ -84,8 +86,9 @@ static uint64_t fnv1a(uint64_t h, const void *p, size_t n)
 
 /* QWEN35_DEPTH_PROFILE_K=k[,k2..]: bracket ONLY the timed decode of these widths
  * with cuProfilerStart/Stop, so `nvprof --profile-from-start off` sees decode
- * kernels and none of the seeding prefill.  libcuda is already loaded by
- * foundry; look the symbols up without linking it. */
+ * kernels and none of the seeding prefill. A start / stop applies to the current
+ * context, and foundry leaves none current: fc_cuda_profiler makes each of its
+ * contexts current in turn (rc = the contexts bracketed, -1 on failure). */
 static void profiler_mark(int k, int start)
 {
     const char *e = getenv("QWEN35_DEPTH_PROFILE_K");
@@ -95,11 +98,11 @@ static void profiler_mark(int k, int start)
     snprintf(list, sizeof(list), ",%s,", e ? e : "");
     if (!strstr(list, want))
         return;
-    void *h = dlopen("libcuda.so.1", RTLD_NOW | RTLD_NOLOAD);
-    int (*fn)(void) = h ? (int (*)(void))dlsym(h, start ? "cuProfilerStart"
-                                                       : "cuProfilerStop")
-                        : NULL;
-    int rc = fn ? fn() : -1;
+#ifdef USE_CUDA
+    const int rc = fc_cuda_profiler(start);
+#else
+    const int rc = -1;
+#endif
     fprintf(stderr, "profiler %s for K=%d: rc=%d\n", start ? "start" : "stop", k, rc);
 }
 
