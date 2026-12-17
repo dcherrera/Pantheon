@@ -244,6 +244,20 @@ static int mtp_topk(pn_q4c *g, int n, int nd, int k, int *ids, float *vals) {
     return 0;
 }
 
+/* PN_Q4_MTP_RED=pipe (read once, gates only): a prefill-kernel history pass keeps the caller's row_seq /
+ * row_pos (the bug a pipelined step's backlog catch-up hit), so the backlog check must fail. 1 on,
+ * else 0. */
+static int pipe_red(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *v = getenv("PN_Q4_MTP_RED");
+        on = v && strcmp(v, "pipe") == 0;
+        if (on)
+            fprintf(stderr, "qwen4exp cuda: RED PN_Q4_MTP_RED=pipe (gates only)\n");
+    }
+    return on;
+}
+
 /* One MTP pass of n rows (row t: sequence seqs[t], slot pos[t], token tokens[t], its h input row
  * already in every rank's mtp_hin row t). The last nd rows are drafts: their top k pairs into ids /
  * vals [nd][k] and their h_out into mtp_hin rows 0 .. nd - 1 for the next pass. prefill: every row
@@ -256,10 +270,16 @@ static int mtp_pass(pn_q4c *g, const int *seqs, const int *pos, const uint32_t *
     const size_t F = sizeof(float), e = (size_t)hp->n_embd, hcd = hcd_floats(g);
     int cur = 0, rc = 0;
     pn_q4c_seq *sq = g->sq;
+    const int *row_seq = g->row_seq, *row_pos = g->row_pos;
     if (pn_q4c_slot_buffers(g) != 0)
         return -1;
-    if (prefill) {   /* the trunk's prefill path on the sequence's own state */
+    if (prefill) {   /* the trunk's prefill path on the sequence's own state (a pipelined step's
+                      * finished group may still be in row_seq: the layers would take it per row) */
         g->sq = &g->seq[seqs[0]];
+        if (!pipe_red()) {
+            g->row_seq = NULL;
+            g->row_pos = NULL;
+        }
     } else {
         g->row_seq = seqs;
         g->row_pos = pos;
@@ -297,8 +317,8 @@ static int mtp_pass(pn_q4c *g, const int *seqs, const int *pos, const uint32_t *
                                    (size_t)(n - nd) * hcd * F, (size_t)nd * hcd * F);
         }
     }
-    g->row_seq = NULL;
-    g->row_pos = NULL;
+    g->row_seq = row_seq;
+    g->row_pos = row_pos;
     g->sq = sq;
     if (rc != 0) {
         pn_q4c_sync_all(g);

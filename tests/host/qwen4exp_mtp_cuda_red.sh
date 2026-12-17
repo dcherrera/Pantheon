@@ -17,6 +17,9 @@
 #   hist     (PN_Q4_MTP_RED) a chunked head-history pass feeds its rows the h one row late
 #   win      (PN_Q4_MTP_TEST_RED) the CPU block takes every prompt row though the handle windows
 #   noend    (PN_Q4_MTP_TEST_RED) a prompt in several calls without its end told: each call windows
+#   pipe     (PN_Q4_MTP_RED) a head-history catch-up inside a pipelined step keeps the step's per-row
+#            sequences (out of range for its rows): FAIL, or a crash / hang (DIE: the bug as served)
+# Each arm runs under timeout ARM_TIMEOUT (900 s).
 #
 # usage: [ONLY="arm ..."] tests/host/qwen4exp_mtp_cuda_red.sh <foundry dir>
 set -u
@@ -27,13 +30,15 @@ if ! make -C "$repo" FOUNDRY="$foundry" USE_CUDA=1 "$t" -j"${JOBS:-2}" > "$repo/
     echo "build failed (build/mtp_cuda_red_build.log): BROKEN"; exit 2
 fi
 fails=0
-arm() {  # arm <name> <env assignment or ""> <expect PASS|FAIL>
+arm() {  # arm <name> <env assignment or ""> <expect PASS|FAIL|FAIL_OR_DIE>
     case " green ${ONLY:-$1} " in *" $1 "*) ;; *) return 0 ;; esac
     local log="$repo/build/mtp_cuda_red_$1.log" verdict
-    (cd "$repo" && env $2 "./$t") > "$log" 2>&1
+    (cd "$repo" && timeout "${ARM_TIMEOUT:-900}" env $2 "./$t") > "$log" 2>&1
+    local rc=$?
     verdict=$(grep -o 'test_qwen4exp_mtp_cuda: [A-Z]* ([0-9]* failing checks)' "$log")
+    [ -z "$verdict" ] && [ "$3" = FAIL_OR_DIE ] && verdict="died (exit $rc): FAIL_OR_DIE"
     case "$verdict" in
-        *"$3"*) echo "$1: $verdict: as expected" ;;
+        *"${3%_OR_DIE}"*) echo "$1: $verdict: as expected" ;;
         "") echo "$1: no verdict (crash? see $log): BROKEN"; fails=$((fails + 1)) ;;
         *) echo "$1: $verdict: WRONG (want $3)"; fails=$((fails + 1)) ;;
     esac
@@ -49,5 +54,6 @@ arm accept PN_Q4_MTP_TEST_RED=accept FAIL
 arm hist PN_Q4_MTP_RED=hist FAIL
 arm win PN_Q4_MTP_TEST_RED=win FAIL
 arm noend PN_Q4_MTP_TEST_RED=noend FAIL
+arm pipe PN_Q4_MTP_RED=pipe FAIL_OR_DIE
 if [ "$fails" -eq 0 ]; then echo "RED PASS"; else echo "RED FAIL ($fails)"; fi
 exit $((fails > 0))

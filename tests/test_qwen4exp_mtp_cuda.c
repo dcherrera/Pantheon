@@ -19,6 +19,8 @@
  *             PN_Q4_VERIFY_RED arms);
  *   window  - a handle with a prefill window (PN_Q4_MTP_HIST_W) drafts as the CPU block fed only
  *             each long prompt's last tokens;
+ *   backlog - two sequences in pipelined steps past the head's backlog, then a draft each vs the CPU
+ *             block;
  *   layouts - one die, and 2 TP2 stages + 2 engram dies (devices from QWEN4EXP_G3_DEVICES); KV fp32,
  *             f16, Q8_0.
  * Build (CUDA host): make USE_CUDA=1 tests/test_qwen4exp_mtp_cuda
@@ -498,6 +500,75 @@ static void run_window(const pn_qwen4exp_model *m, int n_stage, int n_rank, int 
     pn_qwen4exp_cuda_free(g);
 }
 
+/* The head's backlog under the pipelined step (the serve's two-seat decode): sequences 0 and 1 take
+ * turns in flight for N_PIPE tokens each with no draft, so each one's held rows pass
+ * PN_Q4C_MTP_BACKLOG and catch up inside a pipelined call while the other's group is in flight; then
+ * each drafts once (depth 1) vs the CPU block fed the same tokens. */
+#define N_PIPE 140
+#define CAP_PIPE (MAX_PROMPT + N_PIPE + 8)
+static void run_pipe_backlog(const pn_qwen4exp_model *m) {
+    pn_qwen4exp_cuda_opts o = layout(2, 2, 2, PN_QWEN4EXP_KV_FP32);
+    o.cap = CAP_PIPE;
+    pn_qwen4exp_cuda *g = pn_qwen4exp_cuda_new(m, &o);
+    ASSERT_NOT_NULL(g);
+    if (!g)
+        return;
+    const int conv[2] = { 0, 3 };
+    float *h = malloc((size_t)CAP_PIPE * HCD * sizeof(float)), lg[V];
+    uint32_t ids[2][CAP_PIPE];
+    int failed = pn_qwen4exp_cuda_seqs(g, 2) != 0 || !h, same = 0, ties = 0, miss = 0;
+    for (int s = 0; s < 2; s++) {
+        for (int t = 0; t < PROMPT_LEN[conv[s]] + N_PIPE + 1; t++)
+            ids[s][t] = token_of(conv[s], t);
+        failed |= prefill_conv(g, s, conv[s], NULL) != 0;
+    }
+    /* call k puts sequence k % 2 in flight; the other one finishes */
+    int done[2], n_done = 0;
+    for (int k = 0; !failed && k < 2 * N_PIPE + 1; k++) {
+        const int s = k % 2, at = PROMPT_LEN[conv[s]] + k / 2;
+        failed |= pn_qwen4exp_cuda_step_pipe(g, &s, &ids[s][at], k < 2 * N_PIPE ? 1 : 0, done, &n_done,
+                                             NULL) != 0;
+    }
+    failed |= pn_qwen4exp_cuda_pipe_busy(g);
+    for (int s = 0; !failed && s < 2; s++) {
+        const int L = PROMPT_LEN[conv[s]], p = L + N_PIPE;
+        pn_qwen4exp_session *ss = pn_qwen4exp_session_new(m, CAP_PIPE);
+        pn_qwen4exp_mtp *mt = ss ? pn_qwen4exp_mtp_new(m, CAP_PIPE, PN_QWEN4EXP_NUMERICS_FP32) : NULL;
+        failed |= !mt || pn_qwen4exp_session_set_idx_f16(ss, 1) != 0;
+        float zero[HCD] = { 0 };
+        for (int t = 0; !failed && t < p; t++)
+            failed |= pn_qwen4exp_session_step(ss, ids[s][t], NULL, h + (size_t)t * HCD) != 0 ||
+                      pn_qwen4exp_mtp_step(mt, ids[s][t], t ? h + (size_t)(t - 1) * HCD : zero, NULL,
+                                           NULL) != 0;
+        uint32_t d = 0;
+        if (!failed && pn_qwen4exp_cuda_mtp_draft(g, &s, &ids[s][p], 1, 1, &d) == 0 &&
+            pn_qwen4exp_mtp_step(mt, ids[s][p], h + (size_t)(p - 1) * HCD, lg, NULL) == 0) {
+            const int a = argmax(lg, V);
+            if ((uint32_t)a == d)
+                same++;
+            else if (lg[a] - lg[d] < 1e-3f * fmaxf(1.0f, fabsf(lg[a])))
+                ties++;
+            else
+                miss++;
+        } else {
+            failed = 1;
+        }
+        pn_qwen4exp_mtp_free(mt);
+        pn_qwen4exp_session_free(ss);
+    }
+    long rows = 0, passes = 0;
+    pn_qwen4exp_cuda_mtp_hist_stats(g, &rows, &passes, NULL, NULL);
+    printf("  layout 2x2+2, pipelined steps %d x 2 with no draft: drafts vs CPU MTP %d equal, %d near "
+           "ties, %d differ; history rows %ld in %ld passes, %d calls failed\n", N_PIPE, same, ties,
+           miss, rows, passes, failed);
+    ASSERT_INT_EQ(failed, 0);
+    ASSERT_INT_EQ(miss, 0);
+    ASSERT_INT_EQ(same + ties, 2);
+    ASSERT_TRUE(passes > 2);   /* the prompts' rows, then each backlog's catch-up */
+    free(h);
+    pn_qwen4exp_cuda_free(g);
+}
+
 static void test_refuse_shadowed(const pn_qwen4exp_model *m) {
     const pn_qwen4exp_cuda_opts o = layout(1, 1, 0, PN_QWEN4EXP_KV_Q8W);
     pn_qwen4exp_cuda *g = pn_qwen4exp_cuda_new(m, &o);
@@ -529,6 +600,7 @@ static void test_layouts(void) {
         run_window(m, 2, 2, 2, 0);
         run_window(m, 1, 1, 0, 7);   /* 23: calls 7 7 7 2, the window from 7; 41: from 25 */
         run_window(m, 2, 2, 2, 7);
+        run_pipe_backlog(m);
         test_refuse_shadowed(m);
     } else {
         ASSERT_TRUE(0);
