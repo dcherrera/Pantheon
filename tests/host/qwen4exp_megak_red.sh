@@ -28,6 +28,7 @@ foundry="$(cd "${1:?foundry dir}" && pwd)"
 trunk=${2:-}; engram=${3:-}; prompt=${4:-}
 repo="$(cd "$(dirname "$0")/../.." && pwd)"
 work="${WORK:-$repo/build/megak_red}"
+mkdir -p "$work" && work="$(cd "$work" && pwd)"   # absolute: the builds run under make -C
 STAGE=${STAGE:-both}
 LENS=${LENS:-4100,2040,3000,1500}; N_GEN=${N_GEN:-16}; CAP=${CAP:-16384}; DIES=${DIES:-0,1,2,3,4,5}
 PG_L=${PG_L:-2048}; SLOTS=${SLOTS:-2,4}
