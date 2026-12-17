@@ -396,6 +396,11 @@ int pn_q4c_xfer(pn_q4c *g, fc_cuda_ctx *src_ctx, fc_buffer *src, fc_cuda_ctx *ds
         fc_buffer_copy_d2d_ctx(src_ctx, dst, 0, src, 0, bytes);
         return 0;
     }
+    if (pn_q4c_dx_on(g)) {   /* ordered on the two streams: no host wait */
+        const int rc = pn_q4c_dx_copy(g, src_ctx, src, dst_ctx, dst, bytes);
+        if (rc <= 0)
+            return rc;
+    }
     fc_sync_ctx(src_ctx);
     fc_buffer_to_cpu_n(src, g->xfer_host, bytes);
     fc_buffer_from_cpu_n(dst, g->xfer_host, bytes);
@@ -605,7 +610,8 @@ pn_qwen4exp_cuda *pn_qwen4exp_cuda_new(const pn_qwen4exp_model *m, const pn_qwen
     }
     pn_q4c_ledger_print(g);
     dpos_init(g);
-    if (pn_q4c_tp_init(g) != 0 || pn_q4c_slog_open(g) != 0 || pn_q4c_gr_init(g) != 0)
+    if (pn_q4c_tp_init(g) != 0 || pn_q4c_slog_open(g) != 0 || pn_q4c_gr_init(g) != 0 ||
+        pn_q4c_dx_init(g) != 0)
         goto fail;
     g->n_seq = 1;
     g->sq = &g->seq[0];
@@ -628,6 +634,7 @@ void pn_qwen4exp_cuda_free(pn_qwen4exp_cuda *g) {
             if (g->die[s][p].ctx)
                 fc_sync_ctx(g->die[s][p].ctx);
     pn_q4c_gr_free(g);            /* graphs and events live on the dies: before the contexts go */
+    pn_q4c_dx_free(g);
     pn_q4c_slog_close(g->slog);
     g->slog = NULL;
     pn_q4c_weights_free(g);
@@ -927,7 +934,8 @@ int pn_q4c_trunk_layer(pn_q4c *g, pn_q4c_tcur *c) {
     if (s > 0 && il == g->layer_lo[s]) {
         pn_q4c_slog_gpu(g, s - 1, 1);
         for (int p = 0; c->stage_pos && p < g->n_rank; p++)
-            fc_buffer_from_cpu_n(g->die[s][p].sc.pos, &c->pos, sizeof(c->pos));
+            if (pn_q4c_upload(g, g->die[s][p].ctx, g->die[s][p].sc.pos, &c->pos, sizeof(c->pos)) != 0)
+                return -1;
         if (stage_handoff(g, s, c->cur, c->pending, c->n) != 0)
             return -1;
         pn_q4c_slog_lap(g, PN_Q4L_HANDOFF);
@@ -1043,7 +1051,8 @@ static int pass(pn_q4c *g, const uint32_t *tokens, int n, float *logits, float *
         goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_ENGRAM);
     for (int p = 0; p < g->n_rank; p++)   /* the later stages' at their hand-offs */
-        fc_buffer_from_cpu_n(g->die[0][p].sc.pos, &pos, sizeof(pos));
+        if (pn_q4c_upload(g, g->die[0][p].ctx, g->die[0][p].sc.pos, &pos, sizeof(pos)) != 0)
+            goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_SETUP);
     if (pn_q4c_trunk(g, tokens, n, pos, &cur, 1) != 0)
         goto fail;

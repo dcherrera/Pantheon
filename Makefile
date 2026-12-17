@@ -422,6 +422,7 @@ PN_SRC = \
 	src/models/qwen4exp_cuda_steplog.c \
 	src/models/qwen4exp_cuda_graph.c \
 	src/models/qwen4exp_cuda_megak.c \
+	src/models/qwen4exp_cuda_devxfer.c \
 	src/models/qwen4exp_forward_cuda.c \
 	src/models/qwen4exp_cuda_slots.c \
 	src/models/qwen4exp_cuda_verify.c \

@@ -357,11 +357,19 @@ static int slots_side_logits(pn_q4c *g, int n, float *logits) {
     const pn_qwen4exp_hparams *hp = &g->m->hp;
     pn_q4c_die *dv = &g->die[g->n_stage - 1][0];
     const size_t mb = (size_t)n * (size_t)hp->n_embd * sizeof(float);
-    fc_sync_ctx(dv->ctx);
-    fc_buffer_to_cpu_n(dv->sc.m, g->xfer_host, mb);
+    const int dx = pn_q4c_dx_on(g);
+    if (!dx) {
+        fc_sync_ctx(dv->ctx);
+        fc_buffer_to_cpu_n(dv->sc.m, g->xfer_host, mb);
+    }
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
-        fc_buffer_from_cpu_n(sh->slot_m, g->xfer_host, mb);
+        if (dx) {
+            if (pn_q4c_xfer(g, dv->ctx, dv->sc.m, sh->ctx, sh->slot_m, mb) != 0)
+                return -1;
+        } else {
+            fc_buffer_from_cpu_n(sh->slot_m, g->xfer_host, mb);
+        }
         if (pn_q4c_matvec_n(sh->ctx, &sh->lm_head, sh->slot_m, sh->slot_logits, n) != 0)
             return -1;
     }
@@ -461,7 +469,8 @@ int pn_qwen4exp_cuda_step_slots(pn_qwen4exp_cuda *g, const int *seqs, const uint
     g->row_seq = seqs;
     for (int s = 0; s < g->n_stage; s++)
         for (int p = 0; p < g->n_rank; p++)
-            fc_buffer_from_cpu_n(g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int));
+            if (pn_q4c_upload(g, g->die[s][p].ctx, g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int)) != 0)
+                goto fail;
     pn_q4c_slog_lap(g, PN_Q4L_SETUP);
     /* side: embed first, as pass() does (shard 0's stream also carries the engram gathers) */
     if (g->side && pn_q4c_embed_rows(g, tokens, n, cur) != 0)
@@ -498,7 +507,7 @@ static void pipe_pos(pn_q4c *g, const int *seqs, int n, int s0, int s1) {
         pos[t] = g->seq[seqs[t]].n;
     for (int s = s0; s < s1; s++)
         for (int p = 0; p < g->n_rank; p++)
-            fc_buffer_from_cpu_n(g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int));
+            pn_q4c_upload(g, g->die[s][p].ctx, g->die[s][p].slot_pos, pos, (size_t)n * sizeof(int));
 }
 
 /* The group in flight (X) finishes its last stage and head while the call's group (Y) runs every

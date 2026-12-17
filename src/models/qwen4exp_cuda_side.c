@@ -129,6 +129,12 @@ int pn_q4c_side_embed(pn_q4c *g, const uint32_t *tokens, int n, int cur) {
     const size_t bytes = (size_t)n * (size_t)hp->hc_count * (size_t)hp->n_embd * sizeof(float);
     if (pn_q4c_embed(g, sh->ctx, sh->embd, sh->tok, sh->mask1, sh->e, tokens, n, sh->X) != 0)
         return -1;
+    if (pn_q4c_dx_on(g)) {   /* ordered on the streams (qwen4exp_cuda_devxfer.c) */
+        for (int p = 0; p < g->n_rank; p++)
+            if (pn_q4c_xfer(g, sh->ctx, sh->X, g->die[0][p].ctx, g->die[0][p].sc.X[cur], bytes) != 0)
+                return -1;
+        return 0;
+    }
     fc_sync_ctx(sh->ctx);
     fc_buffer_to_cpu_n(sh->X, g->xfer_host, bytes);
     for (int p = 0; p < g->n_rank; p++)
@@ -143,13 +149,24 @@ int pn_q4c_side_logits(pn_q4c *g, int row) {
     fc_buffer *m_row = row ? fc_buffer_offset_view(dv->sc.m, (size_t)row * eb) : dv->sc.m;
     if (!m_row)
         return -1;
-    fc_sync_ctx(dv->ctx);
-    fc_buffer_to_cpu_n(m_row, g->xfer_host, eb);
+    const int dx = pn_q4c_dx_on(g);
+    if (dx) {
+        for (int i = 0; i < g->n_shard; i++)
+            if (pn_q4c_xfer(g, dv->ctx, m_row, g->shard[i].ctx, g->shard[i].m, eb) != 0) {
+                if (row)
+                    fc_buffer_free_view(m_row);
+                return -1;
+            }
+    } else {
+        fc_sync_ctx(dv->ctx);
+        fc_buffer_to_cpu_n(m_row, g->xfer_host, eb);
+    }
     if (row)
         fc_buffer_free_view(m_row);
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
-        fc_buffer_from_cpu_n(sh->m, g->xfer_host, eb);
+        if (!dx)
+            fc_buffer_from_cpu_n(sh->m, g->xfer_host, eb);
         if (pn_q4c_matvec(sh->ctx, &sh->lm_head, sh->m, sh->logits) != 0)
             return -1;
     }

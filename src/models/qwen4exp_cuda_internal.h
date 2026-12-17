@@ -268,6 +268,7 @@ struct pn_qwen4exp_cuda {
     float *v_h;                               /* [VROWS][hc * n_embd]: the verify rows' residuals (MTP) */
     struct pn_q4c_graphs *graphs;           /* decode graphs (qwen4exp_cuda_graph.c) */
     struct pn_q4c_megak *megak;             /* megakernel segments (qwen4exp_cuda_megak.c) */
+    struct pn_q4c_dx *dx;                   /* stream-ordered cross-die copies (devxfer.c) */
 };
 
 /** The stage that runs trunk layer il. */
@@ -500,6 +501,20 @@ int pn_q4c_mk_check(struct pn_qwen4exp_cuda *g);
  * between them in a recording. level 1: the default groups; 2: the wider ones (an arm). */
 void pn_q4c_mk_group_begin(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c, int level);
 void pn_q4c_mk_group_end(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *c);
+
+/* Stream-ordered cross-die copies and uploads (qwen4exp_cuda_devxfer.c, PN_QWEN4_DEV_HANDOFF=1). */
+struct pn_q4c_dx;
+int pn_q4c_dx_init(struct pn_qwen4exp_cuda *g);
+void pn_q4c_dx_free(struct pn_qwen4exp_cuda *g);
+int pn_q4c_dx_on(const struct pn_qwen4exp_cuda *g);
+/** src (src_ctx) -> dst (dst_ctx) through the site's pinned slot, ordered by events. 0, -1, or 1
+ * (no slot: take the blocking path). */
+int pn_q4c_dx_copy(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *src_ctx, fc_buffer *src,
+                   fc_cuda_ctx *dst_ctx, fc_buffer *dst, size_t bytes);
+/** Host bytes to dst on ctx's stream: stream-ordered when the device hand-off is on, else the
+ * blocking copy. 0 or -1. */
+int pn_q4c_upload(struct pn_qwen4exp_cuda *g, fc_cuda_ctx *ctx, fc_buffer *dst, const void *src,
+                  size_t bytes);
 
 /** Drain every die, then zero every die's exchange counters (a pass stopped part way: the ranks
  * of a pair may have stopped at different counts). Every sequence stays valid but the stopped

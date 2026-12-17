@@ -461,7 +461,8 @@ int pn_q4c_engram_issue(pn_q4c *g, const uint32_t *tokens, int n) {
     }
     for (int i = 0; i < g->n_shard; i++) {
         pn_q4c_shard *sh = &g->shard[i];
-        fc_buffer_from_cpu_n(sh->rows, rows, (size_t)n * nh * sizeof(uint64_t));
+        if (pn_q4c_upload(g, sh->ctx, sh->rows, rows, (size_t)n * nh * sizeof(uint64_t)) != 0)
+            return -1;
         const int rc = g->m->engram.coded
                            ? fc_ple_gather_q80r_ctx(sh->ctx, &sh->q80r, sh->rows, sh->part,
                                                     sh->mask, NULL, n, hp->ple_n_heads,
@@ -492,7 +493,8 @@ int pn_q4c_ple_layer(pn_q4c *g, pn_q4c_die *dv, int p, fc_buffer *X, int n) {
              pn_q4c_xfer(g, sh->ctx, sh->mask, dv->ctx, masks[i], (size_t)n * sizeof(uint64_t)) != 0))
             return -1;
     }
-    fc_buffer_from_cpu_n(s->err, &zero, sizeof(int));
+    if (pn_q4c_upload(g, dv->ctx, s->err, &zero, sizeof(int)) != 0)
+        return -1;
     if (fc_ple_combine_ctx(dv->ctx, parts, masks, g->n_shard, s->e, s->err, n, hp->ple_n_heads,
                            hp->ple_head_dim) != 0)
         return -1;
@@ -511,7 +513,8 @@ int pn_q4c_embed(pn_q4c *g, fc_cuda_ctx *ctx, fc_buffer *embd, fc_buffer *tok, f
     uint64_t *id = (uint64_t *)g->xfer_host;
     for (int t = 0; t < n; t++)
         id[t] = tokens[t];
-    fc_buffer_from_cpu_n(tok, id, (size_t)n * sizeof(uint64_t));
+    if (pn_q4c_upload(g, ctx, tok, id, (size_t)n * sizeof(uint64_t)) != 0)
+        return -1;
     if (n == 1) {
         if (fc_ple_gather_q80_ctx(ctx, embd, tok, X, mask1, 1, 1, hp->n_embd, 0,
                                   (unsigned long long)hp->n_vocab) != 0)

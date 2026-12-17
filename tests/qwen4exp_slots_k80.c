@@ -53,12 +53,16 @@
  *         only, no red (the mutation reds).
  *   pmegak pgraph's schedule with megakernel arms (pipe direct / graph / megakernel; batched
  *         direct / graph / megakernel): "PMEGAK N=.. arm=.. agg_tok/s=..", "PMEGAK_RULE".
+ *   dx    the device hand-off (pn_qwen4exp_cuda_set_dev_handoff: cross-die copies and uploads
+ *         ordered on the dies' streams) off vs on with direct / graph / megakernel segments, graph
+ *         mode's schedule, then the pipelined step at N = 2, 4: every row hashes as direct's;
+ *         "DX phase=.. arm=.. tok/s=..", "DX pipe N=.. arm=..", "DX_RULE PASS|FAIL".
  * Every mode prints the per-sequence bytes on the fullest trunk die and each die's used MiB.
  * Argus Assay lines: gate_bits_rows / gate_rows / gate_flips / gate_ties / gate_lp_max (results);
  * agg_tps / slot_tps / step_ms at step=N; solo_tps; fit_seqs, seq_mib, die<i>_mib (results);
  * pipe: slots_tps / pipe_tps at step=N, pipe_diff (result).
  * Usage: qwen4exp_slots_k80 <model.gguf> <engram.gguf> <prompt_ids>
- *        <mode gate|tput|fit|pipe|graph|pgraph|megak|pmegak> <cap>
+ *        <mode gate|tput|fit|pipe|graph|pgraph|megak|pmegak|dx> <cap>
  *        <lens a,b,..> <n_gen> <slots a,b,..> <chunk> <dies a,b,c,d,e,f>
  *   gate, graph, megak: lens = the conversations' prompt lengths; tput, pipe, pgraph, pmegak:
  *   lens[0] = L_TP;
@@ -958,6 +962,106 @@ static int run_pmegak(run_ctx *r, int L, const int *slots, int n_slots) {
     return pass ? 0 : -1;
 }
 
+/* ---- dx mode: the device hand-off (stream-ordered cross-die copies) off vs on ---- */
+
+/* lens as graph mode. Arms (each from the same checkpoints, the graph mode's schedule): direct,
+ * graph (capture, replay), megakernel (record, replay), each with the hand-off off then on; every
+ * row must hash as the first arm's. Then the pipelined step at N = 2 and 4 (L = lens[0] / 2,
+ * sequences prefilled apart): pipe direct / graph / megakernel, hand-off off and on.
+ * "DX phase=.. arm=.. tok/s=..", "DX pipe N=.. arm=..", "DX_RULE PASS|FAIL". */
+static int run_dx(run_ctx *r, const int *lens, int most) {
+    static const struct { const char *name; int graphs, megak, dx, warm; } arm[] = {
+        { "direct", 0, 0, 0, 0 },        { "direct_dx", 0, 0, 1, 0 },
+        { "graph_capture", 1, 0, 0, 1 }, { "graph", 1, 0, 0, 0 },
+        { "graph_dx", 1, 0, 1, 0 },      { "megak_record", 0, 1, 0, 1 },
+        { "megak", 0, 1, 0, 0 },         { "megak_dx", 0, 1, 1, 0 },
+    };
+    enum { NA = (int)(sizeof(arm) / sizeof(arm[0])) };
+    const size_t V = (size_t)r->V, n_h = (size_t)G_PHASES * (size_t)most * (size_t)r->n_gen;
+    uint32_t *ids = malloc((size_t)65536 * sizeof(uint32_t));
+    float *rows = malloc((size_t)16 * V * sizeof(float));
+    uint64_t *h[NA];
+    double ms[NA][G_PHASES] = { { 0 } };
+    pn_qwen4exp_snap *cp[16] = { 0 };
+    int ok = ids && rows && most >= 1 && most <= 16 && pn_qwen4exp_cuda_seqs(r->g, most) == 0;
+    for (int a = 0; a < NA; a++)
+        ok &= (h[a] = calloc(n_h, 8)) != NULL;
+    for (int c = 0; ok && c < most; c++)
+        ok = lens[c] <= 65536 && prefill_seq(r, c, c, lens[c], ids, rows) == 0 &&
+             pn_qwen4exp_cuda_checkpoint(r->g, &cp[c]) == 0;
+    int n_rows[NA] = { 0 }, diff = 0;
+    for (int a = 0; ok && a < NA; a++) {
+        if (arm[a].warm || a == 0)   /* a new mode: drop its graphs / tables, warm and record again */
+            ok = pn_qwen4exp_cuda_set_graphs(r->g, arm[a].graphs) == arm[a].graphs &&
+                 pn_qwen4exp_cuda_set_megak(r->g, arm[a].megak) == arm[a].megak;
+        ok = ok && pn_qwen4exp_cuda_set_dev_handoff(r->g, arm[a].dx) == arm[a].dx;
+        ok = ok && (n_rows[a] = g_arm(r, cp, most, h[a], ms[a], rows)) > 0 && n_rows[a] == n_rows[0];
+        int d = 0;
+        for (int i = 0; ok && i < n_rows[0]; i++)
+            d += h[a][i] != h[0][i];
+        diff += d;
+        printf("DX arm=%s diff=%d\n", arm[a].name, d);
+    }
+    static const char *const name[G_PHASES] = { "step_s0", "slots_all", "slots_2", "slots_1", "step_s2" };
+    for (int p = 0; ok && p < G_PHASES; p++) {
+        int seqs[16], solo;
+        const int n = g_phase(p, most, seqs, &solo);
+        for (int a = 0; a < NA; a++)
+            if (!arm[a].warm) {
+                printf("DX phase=%s rows=%d arm=%s ms=%.2f tok/s=%.2f\n", name[p], n, arm[a].name,
+                       ms[a][p], 1e3 * n / ms[a][p]);
+                printf("@assay metric step=%d dx_%s_tps=%.3f\n", p, arm[a].name, 1e3 * n / ms[a][p]);
+            }
+    }
+    for (int c = 0; c < 16; c++)
+        pn_qwen4exp_snap_free(cp[c]);
+    /* the pipelined step (the 2-4 seat serve path) */
+    static const int Ns[2] = { 2, 4 };
+    const int L = lens[0] / 2 > 64 ? lens[0] / 2 : 64;
+    for (int ni = 0; ok && ni < 2; ni++) {
+        const int N = Ns[ni], K = r->n_gen;
+        uint64_t *hp[NA];
+        for (int a = 0; a < NA; a++)
+            ok &= (hp[a] = calloc((size_t)N * K, 8)) != NULL;
+        pn_qwen4exp_snap *pc[16] = { 0 };
+        ok = ok && pn_qwen4exp_cuda_seqs(r->g, N) == 0;
+        for (int c = 0; ok && c < N; c++)
+            ok = prefill_seq(r, c, c, L - 5 * c, ids, rows) == 0 &&
+                 pn_qwen4exp_cuda_checkpoint(r->g, &pc[c]) == 0;
+        double t[NA] = { 0 };
+        for (int a = 0; ok && a < NA; a++) {
+            if (arm[a].warm || a == 0)
+                ok = pn_qwen4exp_cuda_set_graphs(r->g, arm[a].graphs) == arm[a].graphs &&
+                     pn_qwen4exp_cuda_set_megak(r->g, arm[a].megak) == arm[a].megak;
+            ok = ok && pn_qwen4exp_cuda_set_dev_handoff(r->g, arm[a].dx) == arm[a].dx;
+            for (int c = 0; ok && c < N; c++)
+                ok = pn_qwen4exp_cuda_select(r->g, c) == 0 && pn_qwen4exp_cuda_restore(r->g, pc[c]) == 0;
+            ok = ok && (t[a] = pipe_run(r, 0, N, rows, hp[a], NULL)) > 0;
+            int d = 0;
+            for (int i = 0; ok && i < N * K; i++)
+                d += hp[a][i] != hp[0][i];
+            diff += d;
+            if (ok && !arm[a].warm) {
+                printf("DX pipe N=%d arm=%s agg_tok/s=%.2f diff=%d\n", N, arm[a].name, N * K / t[a], d);
+                printf("@assay metric step=%d dx_pipe_%s_tps=%.3f\n", N, arm[a].name, N * K / t[a]);
+            }
+        }
+        for (int c = 0; c < 16; c++)
+            pn_qwen4exp_snap_free(pc[c]);
+        for (int a = 0; a < NA; a++)
+            free(hp[a]);
+    }
+    pn_qwen4exp_cuda_set_dev_handoff(r->g, 0);
+    printf("@assay result dx_diff=%d\n", diff);
+    const int pass = ok && diff == 0;
+    printf("DX_RULE %s (diff=%d)\n", pass ? "PASS" : "FAIL", diff);
+    for (int a = 0; a < NA; a++)
+        free(h[a]);
+    free(ids);
+    free(rows);
+    return pass ? 0 : -1;
+}
+
 static void print_dies(const int *dies, int assay);
 
 /* The used MiB of every die at one sequence, then the sequences grown until one does not fit:
@@ -1067,6 +1171,8 @@ int main(int argc, char **argv) {
         rc = run_megak(&r, lens, nl);
     else if (strcmp(mode, "pmegak") == 0)
         rc = run_pmegak(&r, lens[0], slots, ns);
+    else if (strcmp(mode, "dx") == 0)
+        rc = run_dx(&r, lens, nl);
     print_dies(dies, 1);
     printf("RESULT %s\n", rc == 0 ? "PASS" : "FAIL");
     pn_qwen4exp_cuda_free(r.g);
