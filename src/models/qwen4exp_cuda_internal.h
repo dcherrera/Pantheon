@@ -489,6 +489,10 @@ int pn_q4c_mk_begin(struct pn_qwen4exp_cuda *g, int s);
 /** The recorded table, or NULL (not recordable: re-issue the segment direct). */
 struct fc_megak_tab *pn_q4c_mk_end(struct pn_qwen4exp_cuda *g);
 int pn_q4c_mk_launch(struct pn_qwen4exp_cuda *g, struct fc_megak_tab *t);
+/** 1 when megakernels run and each table's replay is to be captured into a graph. */
+int pn_q4c_mk_graph_items(const struct pn_qwen4exp_cuda *g);
+/** A table replayed through its captured graph (the stats count it as a replay). */
+void pn_q4c_mk_count_replay(struct pn_qwen4exp_cuda *g);
 /** Before a pass succeeds: -1 when a finished replay on any die aborted (logged; megakernels
  * off for the handle from then on), else 0. No sync. */
 int pn_q4c_mk_check(struct pn_qwen4exp_cuda *g);

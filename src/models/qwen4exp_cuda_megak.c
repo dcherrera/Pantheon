@@ -31,7 +31,9 @@
  *
  * Knobs (measured arms): PN_QWEN4_MEGAK_GRID (physical blocks; 0 = all resident),
  * PN_QWEN4_MEGAK_BARRIER (counter or flags), PN_QWEN4_MEGAK_GROUPS (0: a barrier after every
- * op; 1, default: the independent groups the issue code marks; 2: also the wider groups).
+ * op; 1, default: the independent groups the issue code marks; 2: also the wider groups),
+ * PN_QWEN4_MEGAK_GRAPH=1 (with graphs on: each table's replay captured once into a graph, which
+ * then replays it: its megakernel runs and launch items as a few graph nodes, no host issue).
  */
 #ifdef USE_CUDA
 
@@ -65,6 +67,7 @@ int pn_q4c_mk_init(pn_q4c *g, int eligible) {
     M->k.groups = env_int("PN_QWEN4_MEGAK_GROUPS", 1);
     M->k.grid = env_int("PN_QWEN4_MEGAK_GRID", 0);
     M->k.barrier = bar && strcmp(bar, "flags") == 0 ? 1 : 0;
+    M->k.graph_items = env_int("PN_QWEN4_MEGAK_GRAPH", 0);
     if (env_int("PN_QWEN4_MEGAK", 0) == 1)
         pn_qwen4exp_cuda_set_megak(g, 1);
     return 0;
@@ -82,6 +85,7 @@ static void mk_config(pn_q4c *g) {
     memset(&c, 0, sizeof(c));
     c.grid = k->grid;
     c.barrier = k->barrier;
+    c.device_epoch = k->graph_items;   /* a captured replay's epochs come from the device */
     if (k->red_timeout) {   /* a barrier waits for one block more than the grid: ~50 ms, abort */
         c.extra_arrivals = 1;
         c.spin_clocks = 43750000LL;
@@ -159,6 +163,10 @@ int pn_q4c_mk_launch(pn_q4c *g, fc_megak_tab *t) {
     g->megak->replays++;
     return 0;
 }
+
+int pn_q4c_mk_graph_items(const pn_q4c *g) { return pn_q4c_mk_on(g) && g->megak->k.graph_items; }
+
+void pn_q4c_mk_count_replay(pn_q4c *g) { g->megak->replays++; }
 
 int pn_q4c_mk_check(pn_q4c *g) {
     struct pn_q4c_megak *M = g ? g->megak : NULL;

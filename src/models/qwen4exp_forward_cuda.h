@@ -239,6 +239,8 @@ typedef struct {
     int grid;        /* physical blocks per die; 0 = every resident block */
     int barrier;     /* 0 counter, 1 per-block flags */
     int groups;      /* 0 a barrier after every op; 1 the default independent groups; 2 wider */
+    int graph_items; /* with graphs on: each table's replay captured once into a graph (its runs,
+                      * launches and copies as a few graph nodes), the graph replayed after */
     int red_timeout;
 } pn_qwen4exp_megak_knobs;
 void pn_qwen4exp_cuda_megak_set_knobs(pn_qwen4exp_cuda *g, const pn_qwen4exp_megak_knobs *k);

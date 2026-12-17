@@ -44,8 +44,8 @@
  * candidates bit for bit.
  *   megak decode megakernel segments (qwen4exp_cuda_megak.c) against direct and graphs, graph's
  *         sequences and schedule: arms direct, graph (capture, replay), megakernel (record, replay),
- *         the cheaper-boundary arms (groups off / wider, per-block flags, grids 26 / 39) and both
- *         on. Every row of every arm must hash as direct's; each replay arm must replay and record /
+ *         the cheaper-boundary arms (groups off / wider, per-block flags, grids 26 / 39), both on,
+ *         and each table's replay inside a captured graph. Every row of every arm must hash as direct's; each replay arm must replay and record /
  *         refuse nothing. Then the timeout red: the first replay aborts, that pass fails, the
  *         handle turns megakernels off and the next arm is exact. "MEGAK phase=.. arm=.. tok/s=..",
  *         "MEGAK arm=.. diff=..", "MEGAK <arm> tables=.. ops=.. launches=.. runs=..",
@@ -703,7 +703,7 @@ typedef struct {
     pn_qwen4exp_megak_knobs k;
 } mk_arm;
 
-#define MK_K(groups, grid, barrier) { grid, barrier, groups, 0 }
+#define MK_K(groups, grid, barrier) { grid, barrier, groups, 0, 0 }
 static const mk_arm mk_arms[] = {
     { "direct", 0, 0, 0, MK_K(1, 0, 0) },
     { "graph_capture", 1, 0, 1, MK_K(1, 0, 0) },
@@ -724,6 +724,9 @@ static const mk_arm mk_arms[] = {
     /* both on: megakernel first, a segment that does not record as a graph */
     { "mk_graph_record", 1, 1, 1, MK_K(1, 0, 0) },
     { "mk_graph", 1, 1, 0, MK_K(1, 0, 0) },
+    /* each table's replay captured into a graph (its runs and launch items as graph nodes) */
+    { "mk_graphitems_record", 1, 1, 1, { 0, 0, 1, 1, 0 } },
+    { "mk_graphitems", 1, 1, 0, { 0, 0, 1, 1, 0 } },
 };
 #define MK_ARMS ((int)(sizeof(mk_arms) / sizeof(mk_arms[0])))
 
@@ -744,9 +747,9 @@ static int mk_replay_ok(const mk_arm *a, const pn_qwen4exp_megak_stats *st0,
                         unsigned long long grep_) {
     if (a->rec)
         return 1;
-    if (a->megak)
+    if (a->megak)   /* graph_items: the graphs of the tables were captured by the record arm */
         return st1->replays > st0->replays && st1->records == st0->records &&
-               st1->fails == st0->fails;
+               st1->fails == st0->fails && (!a->k.graph_items || gcap == 0);
     return !a->graphs || (gcap == 0 && grep_ > 0);
 }
 
@@ -766,7 +769,7 @@ static void mk_tables(run_ctx *r, const char *tag) {
 static int mk_abort_red(run_ctx *r, pn_qwen4exp_snap **cp, int most, const int *lens,
                         uint32_t *ids, const uint64_t *h_ref, int n_ref, uint64_t *h, double *ms,
                         float *rows) {
-    pn_qwen4exp_megak_knobs k = { 0, 0, 1, 1 };
+    pn_qwen4exp_megak_knobs k = { 0, 0, 1, 0, 1 };
     pn_qwen4exp_megak_stats st0, st1, st2;
     pn_qwen4exp_cuda_megak_stats(r->g, &st0);
     pn_qwen4exp_cuda_set_graphs(r->g, 0);

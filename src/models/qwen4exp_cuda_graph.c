@@ -355,6 +355,40 @@ static int launch(pn_q4c *g, int s, fc_graph *gr) {
     return fence(g, s, 1, 0) != 0 || fc_graph_launch(gr) != 0 || fence(g, s, 0, 1) != 0 ? -1 : 0;
 }
 
+/* Replay stage s's segment k table: through its graph when graph_items has captured one (or
+ * captures it now, room allowing: the graph is launched as any segment graph), else directly. */
+static int mk_replay(pn_q4c *g, int s, gr_entry *e, int k) {
+    struct pn_q4c_graphs *G = g->graphs;
+    if (e->gr[s][k]) {
+        pn_q4c_mk_count_replay(g);
+        return launch(g, s, e->gr[s][k]);
+    }
+    if (!pn_q4c_mk_graph_items(g) || !G->on || e->bad[s][k] >= GR_MAX_FAIL || !capture_room(g, s))
+        return pn_q4c_mk_launch(g, e->mk[s][k]);
+    if (fc_graph_begin_ctx(g->die[s][0].ctx) != 0)
+        return pn_q4c_mk_launch(g, e->mk[s][k]);
+    fc_graph *gr = NULL;
+    if (fence(g, s, 0, 1) == 0 && fc_megak_launch(e->mk[s][k]) == 0 && fence(g, s, 1, 0) == 0)
+        gr = fc_graph_end_ctx(g->die[s][0].ctx);
+    else
+        fc_graph_free(fc_graph_end_ctx(g->die[s][0].ctx));
+    size_t post[2];
+    if (gr && stage_free(g, s, post) == 0)
+        for (int p = 0; p < g->n_rank; p++)
+            if (G->pre[p] > post[p] && G->pre[p] - post[p] > G->cost)
+                G->cost = G->pre[p] - post[p];
+    if (!gr) {   /* nothing ran: the table replays directly */
+        G->fails++;
+        if (e->bad[s][k] < 255)
+            e->bad[s][k]++;
+        return pn_q4c_mk_launch(g, e->mk[s][k]);
+    }
+    e->gr[s][k] = gr;
+    G->captures++;
+    pn_q4c_mk_count_replay(g);
+    return launch(g, s, gr);
+}
+
 /* End the open segment of stage s: a capture becomes its graph and it runs; a failed capture
  * ran nothing, so its pieces are issued direct from the log. 0 or -1. */
 int pn_q4c_gr_break(pn_q4c *g, int s) {
@@ -435,7 +469,7 @@ static int seg_open(pn_q4c *g, int s) {
     G->open_stage = s;
     G->n_log = 0;
     if (e->mk[s][k] && pn_q4c_mk_on(g)) {
-        if (pn_q4c_mk_launch(g, e->mk[s][k]) != 0)
+        if (mk_replay(g, s, e, k) != 0)
             return -1;
         G->open = 2;
         return 1;
